@@ -26,13 +26,15 @@ import pihole_state
 import resolved
 from pihole_state import (
     SNAP_REVISIONS,
-    ApiFacts,
+    TLS_CHARM_PEM,
+    APIFacts,
     PasswordAccepted,
     PasswordUnset,
     ServiceStatus,
     SnapCheckConfigError,
     SnapCheckOk,
     SnapCheckRuntimeError,
+    pem_digest,
 )
 from tests.unit.conftest import (
     AUTH_OK,
@@ -1062,7 +1064,7 @@ def test_a_failing_setpassword_does_not_leak_the_password(
 #
 # The session-level cases moved to `test_ftl_api.py`. These five
 # exercise the four delegating methods on `Pihole` — the forwarders
-# plus the `ApiTimeoutError` → `PiholeError` conversion, which is the
+# plus the `APITimeoutError` → `PiholeError` conversion, which is the
 # only interesting logic in those four. See ADR-0009 section 4.
 
 
@@ -1122,7 +1124,7 @@ def test_both_api_facts_come_out_of_one_session(
     facts = workload.api_facts(PASSWORD)
 
     # THEN they agree with the machine
-    assert facts == ApiFacts(admin_password=PasswordAccepted(), api_ready=True)
+    assert facts == APIFacts(admin_password=PasswordAccepted(), api_ready=True)
 
     # AND exactly one session was opened and given back: the oracle's
     # own session answers the readiness endpoint too, which halves what
@@ -1488,7 +1490,9 @@ def test_apply_ftl_config_surfaces_a_400_hint_verbatim(
         {
             **AUTH_OK,
             **LOGOUT_OK,
-            "PATCH config": http_error(400, {"hint": "dns.listeningMode: invalid option"}),
+            "PATCH config": http_error(
+                400, {"error": {"hint": "dns.listeningMode: invalid option"}}
+            ),
         },
     )
 
@@ -3263,3 +3267,382 @@ def test_config_mismatch_compares_scalars_as_strings():
         actual="dns.listeningMode = 'LOCAL'",
         remedy="the API returned 200 but the value did not land in pihole.toml",
     )
+
+
+# -- Stage 8: TLS certificate workload operations. ---------------------
+
+LEAF_PEM = "-----BEGIN CERTIFICATE-----\nleaf\n-----END CERTIFICATE-----"
+CHAIN_PEM = "-----BEGIN CERTIFICATE-----\nchain\n-----END CERTIFICATE-----"
+KEY_PEM = "-----BEGIN PRIVATE KEY-----\nkey\n-----END PRIVATE KEY-----"
+COMBINED_PEM = f"{LEAF_PEM}\n{CHAIN_PEM}\n{KEY_PEM}\n"
+
+
+def test_write_tls_certificate_lands_with_mode_0600(
+    workload: pihole.Pihole, snap_data: pathlib.Path
+):
+    """The PEM lands mode 0600 and is read back for content and mode."""
+    # GIVEN a workload with a fake filesystem
+    # WHEN the TLS certificate is written
+    workload.write_tls_certificate(COMBINED_PEM)
+
+    # THEN the file exists at the charm path with the correct content
+    path = snap_data / TLS_CHARM_PEM
+    assert path.read_text(encoding="utf-8") == COMBINED_PEM
+
+    # AND the mode is 0600
+    mode = path.stat().st_mode & 0o777
+    assert mode == 0o600
+
+
+def test_write_tls_certificate_raises_on_content_mismatch(
+    workload: pihole.Pihole, snap_data: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A write that does not land is caught by the read-back."""
+    # GIVEN a filesystem where the write silently writes wrong content
+    path = snap_data / TLS_CHARM_PEM
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    def _fake_write(_self: object, _content: str, **_kwargs: object) -> int:
+        # Write something else — the read-back will catch the mismatch.
+        path.write_bytes(b"wrong content")
+        return len(b"wrong content")
+
+    monkeypatch.setattr(pathlib.Path, "write_text", _fake_write)
+
+    # WHEN the TLS certificate is written
+    # THEN the read-back catches the mismatch
+    with pytest.raises(pihole.PiholeError, match="does not match"):
+        workload.write_tls_certificate(COMBINED_PEM)
+
+
+def test_remove_tls_certificate_deletes_the_file(workload: pihole.Pihole, snap_data: pathlib.Path):
+    """The PEM file is deleted and verified gone."""
+    # GIVEN a PEM file on disk
+    workload.write_tls_certificate(COMBINED_PEM)
+    path = snap_data / TLS_CHARM_PEM
+    assert path.exists()
+
+    # WHEN it is removed
+    workload.remove_tls_certificate()
+
+    # THEN the file is gone
+    assert not path.exists()
+
+
+def test_remove_tls_certificate_is_idempotent(workload: pihole.Pihole, snap_data: pathlib.Path):
+    """Removing an already-absent file is a no-op."""
+    # GIVEN no PEM file on disk
+    path = snap_data / TLS_CHARM_PEM
+    assert not path.exists()
+
+    # WHEN it is removed
+    # THEN no error is raised
+    workload.remove_tls_certificate()
+
+
+def test_remove_tls_certificate_raises_if_file_survives(
+    workload: pihole.Pihole, snap_data: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A deletion that does not take effect is caught."""
+    # GIVEN a PEM file on disk
+    workload.write_tls_certificate(COMBINED_PEM)
+
+    # AND a filesystem where unlink silently does nothing
+    def _fake_unlink(_self: object) -> None:
+        return
+
+    monkeypatch.setattr(pathlib.Path, "unlink", _fake_unlink)
+
+    # WHEN it is removed
+    # THEN the survival is caught
+    with pytest.raises(pihole.PiholeError, match="still on disk"):
+        workload.remove_tls_certificate()
+
+
+def test_tls_cert_path_reads_from_toml(workload: pihole.Pihole, snap_data: pathlib.Path):
+    """tls_cert_path reads webserver.tls.cert from pihole.toml."""
+    # GIVEN a pihole.toml with a custom cert path
+    write_pihole_toml(snap_data, raw='[webserver]\ntls = {cert = "/custom/path.pem"}\n')
+
+    # WHEN the fact is read
+    result = workload.tls_cert_path()
+
+    # THEN the value matches
+    assert result == "/custom/path.pem"
+
+
+def test_tls_charm_pem_digest_returns_none_when_absent(workload: pihole.Pihole):
+    """The digest is None when the charm PEM file does not exist."""
+    # GIVEN no PEM file
+    # WHEN the digest is read
+    result = workload.tls_charm_pem_digest()
+
+    # THEN it is None
+    assert result is None
+
+
+def test_tls_charm_pem_digest_matches_written_content(
+    workload: pihole.Pihole, snap_data: pathlib.Path
+):
+    """The digest matches the SHA-256 of the written PEM."""
+    # GIVEN a PEM file on disk
+    workload.write_tls_certificate(COMBINED_PEM)
+
+    # WHEN the digest is read
+    result = workload.tls_charm_pem_digest()
+
+    # THEN it matches the expected digest
+    assert result == pem_digest(COMBINED_PEM)
+
+
+def test_extract_certificate_pem_returns_first_block():
+    """Return only the first CERTIFICATE block from a combined PEM."""
+    result = pihole.extract_certificate_pem(COMBINED_PEM)
+    assert result.strip() == LEAF_PEM
+
+
+def test_extract_certificate_pem_raises_without_certificate():
+    """Raise when no CERTIFICATE block exists in the PEM."""
+    with pytest.raises(ValueError, match="no CERTIFICATE block"):
+        pihole.extract_certificate_pem(KEY_PEM)
+
+
+# -- verify_served_tls tests. ------------------------------------------
+
+
+def _make_tls_workload(
+    snap_data: pathlib.Path,
+    clock: FakeClock,
+    handshake: Callable[..., str],
+) -> pihole.Pihole:
+    """Build a Pihole with a fake TLS handshake collaborator."""
+    return pihole.Pihole(
+        snap_data=snap_data,
+        tls_handshake=handshake,
+        monotonic=clock.monotonic,
+        sleep=clock.sleep,
+    )
+
+
+def test_verify_served_tls_matching_cert_returns(snap_data: pathlib.Path, clock: FakeClock):
+    """A matching served certificate returns without error."""
+    # GIVEN a PEM file on disk and a server that serves the same cert
+    workload = _make_tls_workload(
+        snap_data,
+        clock,
+        handshake=lambda *_args: LEAF_PEM,
+    )
+    workload.write_tls_certificate(COMBINED_PEM)
+
+    # WHEN the served cert is verified
+    # THEN no error is raised
+    workload.verify_served_tls(timeout=10.0)
+
+
+def test_verify_served_tls_mismatched_serial_raises(snap_data: pathlib.Path, clock: FakeClock):
+    """A mismatched served certificate raises PiholeError."""
+    # GIVEN a PEM file on disk and a server that serves a different cert
+    workload = _make_tls_workload(
+        snap_data,
+        clock,
+        handshake=lambda *_args: "-----BEGIN CERTIFICATE-----\nwrong\n-----END CERTIFICATE-----",
+    )
+    workload.write_tls_certificate(COMBINED_PEM)
+
+    # WHEN the served cert is verified
+    # THEN the mismatch is caught
+    with pytest.raises(pihole.PiholeError, match="does not match"):
+        workload.verify_served_tls(timeout=10.0)
+
+
+def test_verify_served_tls_handshake_failure_raises_after_timeout(
+    snap_data: pathlib.Path, clock: FakeClock
+):
+    """A handshake that never succeeds raises after the bound."""
+    # GIVEN a PEM file on disk and a server that refuses every handshake
+    workload = _make_tls_workload(
+        snap_data,
+        clock,
+        handshake=lambda *_args: (_ for _ in ()).throw(OSError("connection refused")),
+    )
+    workload.write_tls_certificate(COMBINED_PEM)
+
+    # WHEN the served cert is verified
+    # THEN the timeout is reached and the error names the remedy
+    with pytest.raises(pihole.PiholeError, match="connection refused"):
+        workload.verify_served_tls(timeout=10.0)
+
+    # AND the clock advanced by the timeout plus the poll intervals
+    assert clock.now >= 10.0
+
+
+def test_verify_served_tls_eventually_succeeds_after_transient_failures(
+    snap_data: pathlib.Path, clock: FakeClock
+):
+    """A handshake that fails then succeeds returns without error."""
+    # GIVEN a server that fails twice then serves the correct cert
+    attempts: list[int] = [0]
+
+    def _flaky_handshake(*_args: object) -> str:
+        attempts[0] += 1
+        if attempts[0] <= 2:
+            raise OSError("connection refused")
+        return LEAF_PEM
+
+    workload = _make_tls_workload(snap_data, clock, handshake=_flaky_handshake)
+    workload.write_tls_certificate(COMBINED_PEM)
+
+    # WHEN the served cert is verified
+    # THEN it eventually succeeds
+    workload.verify_served_tls(timeout=10.0)
+    assert attempts[0] == 3
+
+
+# -- TLS OSError handlers. ---------------------------------------------
+
+
+def test_tls_charm_pem_digest_oserror_returns_none(
+    workload: pihole.Pihole, snap_data: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+):
+    """An OSError reading the PEM file returns None."""
+    # GIVEN a PEM file that cannot be read
+    path = snap_data / TLS_CHARM_PEM
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(COMBINED_PEM, encoding="utf-8")
+
+    def _failing_read_text(*_args: object, **_kwargs: object) -> str:
+        raise OSError("permission denied")
+
+    monkeypatch.setattr(pathlib.Path, "read_text", _failing_read_text)
+
+    # WHEN the digest is read
+    result = workload.tls_charm_pem_digest()
+
+    # THEN it returns None rather than raising
+    assert result is None
+
+
+def test_write_tls_certificate_write_oserror(
+    workload: pihole.Pihole, monkeypatch: pytest.MonkeyPatch
+):
+    """An OSError during write raises PiholeError with a remedy."""
+
+    # GIVEN a filesystem where write_text raises OSError
+    def _failing_write_text(*_args: object, **_kwargs: object) -> int:
+        raise OSError("no space left on device")
+
+    monkeypatch.setattr(pathlib.Path, "write_text", _failing_write_text)
+
+    # WHEN the TLS certificate is written
+    # THEN the error carries the remedy
+    with pytest.raises(pihole.PiholeError, match="no space left on device"):
+        workload.write_tls_certificate(COMBINED_PEM)
+
+
+def test_write_tls_certificate_readback_oserror(
+    workload: pihole.Pihole, snap_data: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+):
+    """An OSError during read-back raises PiholeError."""
+    # GIVEN a write that succeeds but read-back fails
+    path = snap_data / TLS_CHARM_PEM
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Let write_text and chmod succeed, but make read_text fail.
+    def _failing_read_text(*_args: object, **_kwargs: object) -> str:
+        raise OSError("read error")
+
+    monkeypatch.setattr(pathlib.Path, "read_text", _failing_read_text)
+
+    # WHEN the TLS certificate is written
+    # THEN the read-back failure is caught
+    with pytest.raises(pihole.PiholeError, match="read-back failed"):
+        workload.write_tls_certificate(COMBINED_PEM)
+
+
+def test_write_tls_certificate_stat_oserror(
+    workload: pihole.Pihole, snap_data: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+):
+    """An OSError during stat raises PiholeError."""
+    # GIVEN a write and read-back that succeed but stat fails
+    workload.write_tls_certificate(COMBINED_PEM)
+
+    def _failing_stat(*_args: object, **_kwargs: object) -> object:
+        raise OSError("stat failed")
+
+    monkeypatch.setattr(pathlib.Path, "stat", _failing_stat)
+
+    # WHEN the TLS certificate is written again
+    # THEN the stat failure is caught
+    with pytest.raises(pihole.PiholeError, match="stat failed"):
+        workload.write_tls_certificate(COMBINED_PEM)
+
+
+def test_write_tls_certificate_wrong_mode(
+    workload: pihole.Pihole, snap_data: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A file with the wrong mode after write raises PiholeError."""
+
+    # GIVEN a chmod that silently does nothing
+    def _noop_chmod(*_args: object, **_kwargs: object) -> None:
+        return
+
+    monkeypatch.setattr(pathlib.Path, "chmod", _noop_chmod)
+
+    # WHEN the TLS certificate is written
+    # THEN the wrong mode is caught
+    with pytest.raises(pihole.PiholeError, match="mode is"):
+        workload.write_tls_certificate(COMBINED_PEM)
+
+
+def test_remove_tls_certificate_unlink_oserror(
+    workload: pihole.Pihole, snap_data: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+):
+    """An OSError during unlink raises PiholeError."""
+    # GIVEN a PEM file on disk
+    workload.write_tls_certificate(COMBINED_PEM)
+
+    def _failing_unlink(*_args: object, **_kwargs: object) -> None:
+        raise OSError("unlink failed")
+
+    monkeypatch.setattr(pathlib.Path, "unlink", _failing_unlink)
+
+    # WHEN it is removed
+    # THEN the error carries the remedy
+    with pytest.raises(pihole.PiholeError, match="unlink failed"):
+        workload.remove_tls_certificate()
+
+
+def test_verify_served_tls_pem_without_certificate_raises(
+    snap_data: pathlib.Path, clock: FakeClock
+):
+    """A charm PEM without a CERTIFICATE block raises PiholeError."""
+    # GIVEN a charm PEM on disk that carries only a key
+    workload = _make_tls_workload(snap_data, clock, handshake=lambda *_args: LEAF_PEM)
+    workload.write_tls_certificate(KEY_PEM)
+
+    # WHEN the served certificate is verified
+    # THEN the failure is a PiholeError with a remedy, never a bare
+    # ValueError that would leave the unit in error state
+    with pytest.raises(pihole.PiholeError, match="CERTIFICATE block"):
+        workload.verify_served_tls(timeout=10.0)
+
+
+def test_verify_served_tls_pem_read_oserror(snap_data: pathlib.Path, clock: FakeClock):
+    """An OSError reading the PEM in verify_served_tls raises."""
+    # GIVEN a PEM file that cannot be read
+    workload = _make_tls_workload(snap_data, clock, handshake=lambda *_args: LEAF_PEM)
+    # Write the PEM so the path exists, then make read_text fail.
+    workload.write_tls_certificate(COMBINED_PEM)
+
+    def _failing_read_text(*_args: object, **_kwargs: object) -> str:
+        raise OSError("permission denied")
+
+    # verify_served_tls constructs a new Path, so patch the class.
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(pathlib.Path, "read_text", _failing_read_text)
+
+    try:
+        with pytest.raises(pihole.PiholeError, match="permission denied"):
+            workload.verify_served_tls(timeout=10.0)
+    finally:
+        monkeypatch.undo()

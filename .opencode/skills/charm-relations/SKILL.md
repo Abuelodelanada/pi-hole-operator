@@ -6,7 +6,7 @@ description: >-
   databag schemas, and failure modes. Also covers which charm libraries are
   recommended versus deprecated in 2026. Load before writing provides/requires.
 metadata:
-  verified: "2026-08-06"
+  verified: "2026-11-27"
 ---
 
 # Relations
@@ -136,7 +136,7 @@ Badges: ✅ recommended, 🚫 deprecated, no badge = neither.
 |---|---|---|---|---|
 | `cos_agent` | provides | `charms.grafana_agent.v0.cos_agent` (Charmhub) | no badge | The only Charmhub-hosted library this charm needs. See `charm-cos-integration`. |
 | `dns` / DNS-as-a-service | provides | none canonical | — | If exposing Pi-hole as a resolver to other charms, check `charm-relation-interfaces` first. Do not invent an interface without checking. |
-| `tls-certificates` | requires | `tls_certificates_interface.v4` | ✅ | Only if serving the admin UI over HTTPS. FTL reads `webserver.tls.cert`. |
+| `tls-certificates` | requires | `charmlibs.interfaces.tls_certificates` (PyPI: `charmlibs-interfaces-tls-certificates`) | ✅ | ADR-0011. The Charmhub `tls_certificates_interface.v4` is deprecated in favour of the PyPI charmlib — a bug-for-bug migration (verified 2026-11-27). FTL reads `webserver.tls.cert` (snap-constraints §5.3). |
 | peer | peers | none | — | Needed if multiple units ever have to agree on anything (leader-elected password, coordinated gravity refresh). |
 
 `charmlibs.interfaces.otlp` exists (`charmlibs-interfaces-otlp`, 0.5.0, pre-1.0)

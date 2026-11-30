@@ -6,7 +6,7 @@ description: >-
   the flaplint static analyser for relation-databag ordering churn. Load before
   editing pyproject.toml lint config or resolving a style question.
 metadata:
-  verified: "2026-08-07"
+  verified: "2026-11-27"
 ---
 
 # Python style
@@ -121,6 +121,15 @@ These need human attention because they are judgement, not pattern:
   `snap.SnapError`, not `Exception`.
 - **A `try` block wraps the minimum.** If the body is ten lines, you no longer
   know which one raised.
+- **Acronyms in CapWords are all-caps.** PEP 8's Class Names note: *"When using
+  abbreviations in CapWords, capitalize all the letters of the abbreviation.
+  Thus HTTPServerError is better than HttpServerError."* So `TLSReady`,
+  `AwaitAPI`, `APIConfigError`, `SetFTLConfig` — never `TlsReady`. One
+  exception, for readability (the note's purpose, not its enemy): when two
+  acronyms adjoin, the suffix stays word-form — `FTLApi`, not `FTLAPI`. In
+  snake_case the acronym is lowercase (`await_api`, `tls_cert_path`), and in
+  constants all-caps (`TLS_CHARM_PEM`) — both already what the code does.
+  Renamed repo-wide 2026-11-27, while the charm was unpublished.
 
 ## PEP 257 docstrings
 

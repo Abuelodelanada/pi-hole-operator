@@ -72,13 +72,19 @@ platforms:
 assumes:
   - juju >= 3.6.17
 
-# The one relation: optional, so the charm reaches ActiveStatus with zero
+# Both relations are optional, so the charm reaches ActiveStatus with zero
 # relations (rule 5). `limit: 1` is decided at birth because Juju enforces
 # it and adding it later breaks `juju refresh` for existing deployments
-# (ADR-0008 §2.3).
+# (ADR-0008 §2.3, ADR-0011 §4.1).
 provides:
   cos-agent:
     interface: cos_agent
+    limit: 1
+    optional: true
+
+requires:
+  certificates:
+    interface: tls-certificates
     limit: 1
     optional: true
 

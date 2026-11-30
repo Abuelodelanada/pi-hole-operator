@@ -382,6 +382,61 @@ The charm still sets its own password before the first start (ADR-0007), so the
 launcher's generation never fires on a charm-managed unit — and a two-password
 collision cannot happen.
 
+### 5.3 TLS serving: one combined PEM, restart to reload, no SNI
+
+Verified 2026-11-27 against the FTL **v6.7** source (tag `v6.7`:
+`src/config/config.c`, `src/webserver/webserver.c`, `src/api/config.c`),
+then verified live the same day on the deployed unit (revision 1464) — the
+snap-branch build that pin carries is newer than the v6.7 tag, and the two
+live-verified bullets below are the ones that differ. The charm-driven flow
+is pinned end-to-end by Stage 8's integration test
+([ADR-0011](adr/0011-tls-certificates-for-the-admin-ui.md)).
+
+- **One combined PEM file.** `webserver.tls.cert` (`config.c:1136-1142`) points
+  at a single `*.pem` containing **both** a `CERTIFICATE` and a `PRIVATE KEY`
+  section — there is no separate key file. Default `/etc/pihole/tls.pem`, the
+  in-sandbox path whose host location is `$SNAP_DATA/etc/pihole/tls.pem` (§6).
+  The documented recipe is `cp server.crt server.pem && cat server.key >>
+  server.pem`. All directories along the path must be readable by the user
+  running FTL — root, in this snap (§6).
+- **TLS is activated by `webserver.port`, not by the cert key.** Port entries
+  take suffixes: `s` = TLS, `r` = redirect to the first SSL port, `o` = optional
+  (bind failure not fatal); they combine (`80or,443os`). Default
+  `"80o,443os,[::]:80o,[::]:443os"` — HTTP and HTTPS are served simultaneously,
+  with no redirect (`config.c:1072-1078`).
+- **Both keys are API-settable and restart FTL.** Each carries only
+  `FLAG_RESTART_FTL` (`config.c:1139`, `config.c:1075`) — not
+  `FLAG_API_READ_ONLY` — so `PATCH /api/config` reaches them, and a changed
+  value sets `dnsmasq_changed` (`api/config.c:810-811`), which restarts FTL
+  once the write completes. **There is no hot reload**: a renewed certificate
+  written to the same path is served only after an explicit restart.
+- **No SNI.** CivetWeb receives exactly one `ssl_certificate` option
+  (`webserver.c:788-789`) — one certificate per listening socket, no
+  per-hostname selection. One certificate must cover every name and address
+  the UI is reached by.
+- **FTL never renews a certificate it did not generate.** It regenerates its own
+  self-signed cert two days before expiry, recognising it by its issuer;
+  a user-supplied certificate is served until replaced from outside
+  (`webserver.tls.validity`, `config.c:1116-1120`). Renewal is the caller's
+  job, not FTL's.
+- **A cert/domain mismatch warns but serves.** If the certificate does not
+  cover `webserver.domain`, FTL logs a mismatch warning and serves it anyway
+  (`webserver.c:786`).
+- **`webserver.tls.cert` must be an absolute path — verified live.** A
+  relative value is rejected with HTTP 400 and the hint
+  `webserver.tls.cert ("<path>") must be an absolute path` (observed
+  2026-11-27 on the deployed revision 1464; the check is absent from the
+  v6.7 tag and present in the newer snap-branch build that pin carries —
+  `src/config/validator.c` on main). The config value must use the
+  in-sandbox spelling — `/etc/pihole/tls-charm.pem` — while the host-side
+  file the charm writes is `$SNAP_DATA/etc/pihole/tls-charm.pem` (§6): two
+  spellings of one file, and only the sandbox one is accepted.
+- **API error bodies nest the hint under `error` — verified live.** The 400
+  above returned `{"error": {"key": "bad_request", "message": "Invalid
+  configuration", "hint": "webserver.tls.cert (\"...\") must be an absolute
+  path"}}` — the same nested shape as the 403 in §7.2.8. A client reading a
+  top-level `hint` finds nothing; that absence is the client's bug, not the
+  server's silence.
 
 ---
 

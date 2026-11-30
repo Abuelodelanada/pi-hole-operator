@@ -9,6 +9,7 @@ methods after Stages 3 and 7 landed on the snap-facing half.
 [ADR-0003: Reconciler and functional core](0003-reconciler-and-functional-core.md),
 [ADR-0004: FTL configuration mechanism](0004-ftl-configuration-mechanism.md),
 [ADR-0007: Admin password handling](0007-admin-password-handling.md),
+[ADR-0011: TLS Certificates for the Admin UI](0011-tls-certificates-for-the-admin-ui.md),
 [Snap constraints reference](../snap-constraints.md)
 
 ---

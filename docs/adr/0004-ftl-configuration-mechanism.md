@@ -10,7 +10,7 @@ PATCH authenticates with the admin password. Re-verified on a deployed unit; see
 snap's launcher self-signs TLS and serves the webserver from the first boot
 (upstream PR #15, byte-identical in the pinned revision 1400), so there is no
 bootstrap-phase key and the charm no longer touches `webserver.port`.
-**Related:** [ADR-0003: Reconciler and Functional Core](0003-reconciler-and-functional-core.md), [ADR-0005: Status Semantics and Failure Handling](0005-status-semantics-and-failure-handling.md), [ADR-0006: Configuration Surface](0006-configuration-surface.md), [ADR-0007: Admin Password Handling](0007-admin-password-handling.md), [ADR-0009: Split the FTL API client out of `Pihole`](0009-ftl-api-client-module.md), [snap constraints §4](../snap-constraints.md)
+**Related:** [ADR-0003: Reconciler and Functional Core](0003-reconciler-and-functional-core.md), [ADR-0005: Status Semantics and Failure Handling](0005-status-semantics-and-failure-handling.md), [ADR-0006: Configuration Surface](0006-configuration-surface.md), [ADR-0007: Admin Password Handling](0007-admin-password-handling.md), [ADR-0009: Split the FTL API client out of `Pihole`](0009-ftl-api-client-module.md), [ADR-0011: TLS Certificates for the Admin UI](0011-tls-certificates-for-the-admin-ui.md), [snap constraints §4](../snap-constraints.md)
 
 ---
 

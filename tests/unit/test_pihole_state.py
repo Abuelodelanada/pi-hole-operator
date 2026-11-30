@@ -8,18 +8,22 @@ is precisely why the ordering lives in data.
 """
 
 import dataclasses
+from collections.abc import Sequence
 
 import pytest
 
 from pihole_state import (
     API_READY_TIMEOUT,
+    FTL_DEFAULT_TLS_CERT,
     SNAP_NAME,
     SNAP_REVISIONS,
+    TLS_CERT_KEY,
+    TLS_CHARM_PEM_SANDBOX,
     UNCONDITIONAL_PLUGS,
     Active,
     AdminPasswordState,
-    ApiFacts,
-    AwaitApi,
+    APIFacts,
+    AwaitAPI,
     Blocked,
     ConnectPlugs,
     DhcpPool,
@@ -35,21 +39,28 @@ from pihole_state import (
     PiholeOutcome,
     ReleasePort53,
     RemoveGravityTimer,
+    RemoveTLSCertificate,
     Report,
     ReportThenDiagnose,
-    RestartFtl,
+    RestartFTL,
     ServiceStatus,
     SetAdminPassword,
-    SetFtlConfig,
+    SetFTLConfig,
     SetNtpServer,
     SnapAbsent,
     SnapCheckConfigError,
     SnapCheckOk,
     SnapCheckRuntimeError,
     SnapPresent,
-    StartFtl,
+    StartFTL,
+    TLSOff,
+    TLSPending,
+    TLSReady,
+    VerifyServedTLS,
     WaitForDhcpBind,
     WriteGravityTimer,
+    WriteTLSCertificate,
+    assemble_tls_pem,
     compute,
     dhcp_port_blocked,
     dhcp_port_blocked_reason,
@@ -59,6 +70,7 @@ from pihole_state import (
     in_pool_subnet,
     open_ports,
     password_problem,
+    pem_digest,
     plugs_for,
     revision_for,
     snap_check_status,
@@ -94,6 +106,8 @@ def converged(**overrides: object) -> SnapPresent:
         dhcp_active=False,
         dhcp_pool=None,
         machine_ipv4_addresses=frozenset(),
+        tls_cert_path=None,
+        tls_charm_pem_digest=None,
     )
     return dataclasses.replace(state, **overrides)
 
@@ -131,6 +145,8 @@ class FactsStub:
     dhcp_active_value: bool | None = False
     pool: DhcpPool | None = None
     machine_addrs: frozenset[str] | None = frozenset()
+    tls_path: str | None = None
+    tls_digest: str | None = None
     reads: list[str] = dataclasses.field(default_factory=list[str])
     passwords_offered: list[str] = dataclasses.field(default_factory=list[str])
 
@@ -159,11 +175,11 @@ class FactsStub:
         self.reads.append("ftl_status")
         return self.service
 
-    def api_facts(self, password: str) -> ApiFacts:
+    def api_facts(self, password: str) -> APIFacts:
         """Classify the offered password and probe readiness at once."""
         self.reads.append("api_facts")
         self.passwords_offered.append(password)
-        return ApiFacts(admin_password=self.password, api_ready=self.ready)
+        return APIFacts(admin_password=self.password, api_ready=self.ready)
 
     def port53_released(self) -> bool:
         """Report whether port 53 has been freed."""
@@ -230,6 +246,16 @@ class FactsStub:
         self.reads.append("machine_ipv4_addresses")
         return self.machine_addrs
 
+    def tls_cert_path(self) -> str | None:
+        """Report the configured webserver.tls.cert value."""
+        self.reads.append("tls_cert_path")
+        return self.tls_path
+
+    def tls_charm_pem_digest(self) -> str | None:
+        """Report the SHA-256 digest of the charm PEM file."""
+        self.reads.append("tls_charm_pem_digest")
+        return self.tls_digest
+
 
 def test_absent_snap_yields_the_whole_ordered_install_sequence():
     # GIVEN a machine with nothing installed
@@ -247,9 +273,9 @@ def test_absent_snap_yields_the_whole_ordered_install_sequence():
         ConnectPlugs(plugs=UNCONDITIONAL_PLUGS),
         SetNtpServer(active=False),
         SetAdminPassword(PASSWORD),
-        StartFtl(),
-        AwaitApi(),
-        SetFtlConfig(
+        StartFTL(),
+        AwaitAPI(),
+        SetFTLConfig(
             password=PASSWORD,
             config=(
                 ("dns.blocking.active", True),
@@ -276,21 +302,21 @@ def test_the_bootstrap_order_is_the_correctness_condition():
     # workload's actual constraint: the launcher no longer pre-checks
     # the port and crash-loops on EADDRINUSE. Installing does not start
     # it, because the snap ships install-mode: disable.
-    assert kinds.index(ReleasePort53) < kinds.index(StartFtl)
+    assert kinds.index(ReleasePort53) < kinds.index(StartFTL)
 
     # AND the NTP server is closed before the first start, so 123/udp
     # is never served, not even briefly
-    assert kinds.index(SetNtpServer) < kinds.index(StartFtl)
+    assert kinds.index(SetNtpServer) < kinds.index(StartFTL)
 
     # AND the admin password is applied before the daemon serves, so
     # there is no window in which the config API is open to the network
-    assert kinds.index(SetAdminPassword) < kinds.index(StartFtl)
+    assert kinds.index(SetAdminPassword) < kinds.index(StartFTL)
 
     # AND readiness is gated after the start, not before it
-    assert kinds.index(StartFtl) < kinds.index(AwaitApi)
+    assert kinds.index(StartFTL) < kinds.index(AwaitAPI)
 
     # AND config lands last, because the API only exists after the gate
-    assert kinds.index(AwaitApi) < kinds.index(SetFtlConfig)
+    assert kinds.index(AwaitAPI) < kinds.index(SetFTLConfig)
 
 
 def test_converged_machine_yields_only_noop():
@@ -310,9 +336,9 @@ def test_converged_machine_yields_only_noop():
         ({"refresh_held": False}, HoldSnapRefresh()),
         ({"admin_password": PasswordUnset()}, SetAdminPassword(PASSWORD)),
         ({"admin_password": PasswordRejected()}, SetAdminPassword(PASSWORD)),
-        ({"ftl_active": False}, StartFtl()),
-        ({"ftl_enabled": False}, StartFtl()),
-        ({"api_ready": False}, AwaitApi()),
+        ({"ftl_active": False}, StartFTL()),
+        ({"ftl_enabled": False}, StartFTL()),
+        ({"api_ready": False}, AwaitAPI()),
     ],
 )
 def test_one_drifted_fact_yields_exactly_one_outcome(
@@ -341,7 +367,7 @@ def test_closing_the_ntp_server_brings_its_own_readiness_gate():
     # waiting for it. The configure hook restarts FTL whenever a value
     # actually changes, so `api_ready` being true at fetch time says
     # nothing about the state this plan leaves behind.
-    assert outcomes == (SetNtpServer(active=False), AwaitApi())
+    assert outcomes == (SetNtpServer(active=False), AwaitAPI())
 
 
 def test_an_unknown_ntp_state_is_treated_as_open():
@@ -356,7 +382,7 @@ def test_an_unknown_ntp_state_is_treated_as_open():
     # costs one idempotent `snap set` whose own read-back has the final
     # word; treating it as closed would leave 123/udp bound on a
     # machine this charm could have fixed.
-    assert outcomes == (SetNtpServer(active=False), AwaitApi())
+    assert outcomes == (SetNtpServer(active=False), AwaitAPI())
 
 
 def test_an_unverifiable_password_is_left_alone():
@@ -369,7 +395,7 @@ def test_an_unverifiable_password_is_left_alone():
 
     # THEN the password is not rewritten: nothing is exposed while a
     # hash is set, and rewriting it every reconcile would be churn
-    assert outcomes == (StartFtl(), AwaitApi())
+    assert outcomes == (StartFTL(), AwaitAPI())
 
 
 def test_an_empty_pwhash_is_always_reapplied():
@@ -404,27 +430,27 @@ def test_a_wholly_drifted_machine_keeps_the_bootstrap_order():
     assert ReleasePort53 in kinds
     assert SetNtpServer in kinds
     assert SetAdminPassword in kinds
-    assert StartFtl in kinds
-    assert AwaitApi in kinds
+    assert StartFTL in kinds
+    assert AwaitAPI in kinds
     # The port correction precedes the NTP correction, exactly as in
     # `_bootstrap` — the parity this test exists to enforce
-    assert kinds.index(SetAdminPassword) < kinds.index(StartFtl)
-    assert kinds.index(StartFtl) < kinds.index(AwaitApi)
+    assert kinds.index(SetAdminPassword) < kinds.index(StartFTL)
+    assert kinds.index(StartFTL) < kinds.index(AwaitAPI)
 
 
 def test_awaiting_the_api_carries_a_bounded_timeout():
     # GIVEN the default readiness gate
     # WHEN it is constructed without arguments
     # THEN it still cannot wait forever
-    assert AwaitApi().timeout == API_READY_TIMEOUT
-    assert AwaitApi().timeout > 0
+    assert AwaitAPI().timeout == API_READY_TIMEOUT
+    assert AwaitAPI().timeout > 0
 
 
 def test_the_password_never_appears_in_a_repr():
     # GIVEN the three places the plaintext password is carried
     intent = PiholeIntent(admin_password="hunter2")
     outcome = SetAdminPassword("hunter2")
-    config = SetFtlConfig(config=(("dns.dnssec", True),), password="hunter2")
+    config = SetFTLConfig(config=(("dns.dnssec", True),), password="hunter2")
 
     # WHEN any of them is rendered, as logging an outcome does
     # THEN the password is not in the output
@@ -476,6 +502,8 @@ def test_fetch_reads_every_fact_exactly_once():
         "port53_released",
         "port67_free",
         "refresh_held",
+        "tls_cert_path",
+        "tls_charm_pem_digest",
         "upstream_dns",
         "workload_version",
     ]
@@ -533,7 +561,7 @@ def test_drifted_blocking_enabled_yields_set_ftl_config():
     outcomes = compute(state, INTENT)
 
     # THEN the drifted key is applied via the API
-    assert outcomes == (SetFtlConfig(password=PASSWORD, config=(("dns.blocking.active", True),)),)
+    assert outcomes == (SetFTLConfig(password=PASSWORD, config=(("dns.blocking.active", True),)),)
 
 
 def test_drifted_dnssec_yields_set_ftl_config():
@@ -544,7 +572,7 @@ def test_drifted_dnssec_yields_set_ftl_config():
     outcomes = compute(state, INTENT)
 
     # THEN the drifted key is applied
-    assert outcomes == (SetFtlConfig(password=PASSWORD, config=(("dns.dnssec", False),)),)
+    assert outcomes == (SetFTLConfig(password=PASSWORD, config=(("dns.dnssec", False),)),)
 
 
 def test_drifted_upstream_dns_yields_set_ftl_config():
@@ -557,7 +585,7 @@ def test_drifted_upstream_dns_yields_set_ftl_config():
 
     # THEN the drifted key is applied
     assert outcomes == (
-        SetFtlConfig(password=PASSWORD, config=(("dns.upstreams", ("1.1.1.1", "9.9.9.9")),)),
+        SetFTLConfig(password=PASSWORD, config=(("dns.upstreams", ("1.1.1.1", "9.9.9.9")),)),
     )
 
 
@@ -570,7 +598,7 @@ def test_drifted_listening_mode_yields_set_ftl_config():
     outcomes = compute(state, intent)
 
     # THEN the drifted key is applied
-    assert outcomes == (SetFtlConfig(password=PASSWORD, config=(("dns.listeningMode", "ALL"),)),)
+    assert outcomes == (SetFTLConfig(password=PASSWORD, config=(("dns.listeningMode", "ALL"),)),)
 
 
 def test_multiple_drifts_are_sorted_by_key():
@@ -594,7 +622,7 @@ def test_multiple_drifts_are_sorted_by_key():
 
     # THEN the config is sorted by key name, not by insertion order
     assert outcomes == (
-        SetFtlConfig(
+        SetFTLConfig(
             password=PASSWORD,
             config=(
                 ("dns.blocking.active", False),
@@ -614,7 +642,7 @@ def test_unmanaged_upstream_dns_produces_no_outcome():
     # WHEN the plan is computed
     outcomes = compute(state, intent)
 
-    # THEN no SetFtlConfig is emitted for upstreams
+    # THEN no SetFTLConfig is emitted for upstreams
     assert outcomes == (Noop(),)
 
 
@@ -626,7 +654,7 @@ def test_unmanaged_listening_mode_produces_no_outcome():
     # WHEN the plan is computed
     outcomes = compute(state, intent)
 
-    # THEN no SetFtlConfig is emitted for listening mode
+    # THEN no SetFTLConfig is emitted for listening mode
     assert outcomes == (Noop(),)
 
 
@@ -638,7 +666,7 @@ def test_none_blocking_state_drifts():
     outcomes = compute(state, INTENT)
 
     # THEN None drifts — it is not the same as True
-    assert outcomes == (SetFtlConfig(password=PASSWORD, config=(("dns.blocking.active", True),)),)
+    assert outcomes == (SetFTLConfig(password=PASSWORD, config=(("dns.blocking.active", True),)),)
 
 
 def test_none_dnssec_state_drifts():
@@ -649,7 +677,7 @@ def test_none_dnssec_state_drifts():
     outcomes = compute(state, INTENT)
 
     # THEN None drifts — it is not the same as False
-    assert outcomes == (SetFtlConfig(password=PASSWORD, config=(("dns.dnssec", False),)),)
+    assert outcomes == (SetFTLConfig(password=PASSWORD, config=(("dns.dnssec", False),)),)
 
 
 def test_ntp_server_enabled_when_state_is_not_clearly_enabled():
@@ -662,7 +690,7 @@ def test_ntp_server_enabled_when_state_is_not_clearly_enabled():
     outcomes = compute(state, intent)
 
     # THEN the NTP server is enabled, and the restart is waited out
-    assert outcomes == (SetNtpServer(active=True), AwaitApi())
+    assert outcomes == (SetNtpServer(active=True), AwaitAPI())
 
 
 def test_ntp_server_not_enabled_when_already_on():
@@ -686,7 +714,7 @@ def test_ntp_server_disabled_when_intent_says_off_and_state_is_open():
     outcomes = compute(state, INTENT)
 
     # THEN the NTP server is closed
-    assert outcomes == (SetNtpServer(active=False), AwaitApi())
+    assert outcomes == (SetNtpServer(active=False), AwaitAPI())
 
 
 # -- open_ports. -------------------------------------------------------
@@ -717,11 +745,11 @@ def test_open_ports_with_ntp():
     ("ntp_server_active", "ntp_server_enabled", "expected"),
     [
         (True, True, (Noop(),)),
-        (False, True, (SetNtpServer(active=True), AwaitApi())),
-        (None, True, (SetNtpServer(active=True), AwaitApi())),
-        (True, False, (SetNtpServer(active=False), AwaitApi())),
+        (False, True, (SetNtpServer(active=True), AwaitAPI())),
+        (None, True, (SetNtpServer(active=True), AwaitAPI())),
+        (True, False, (SetNtpServer(active=False), AwaitAPI())),
         (False, False, (Noop(),)),
-        (None, False, (SetNtpServer(active=False), AwaitApi())),
+        (None, False, (SetNtpServer(active=False), AwaitAPI())),
     ],
     ids=[
         "on-and-wanted",
@@ -760,7 +788,7 @@ def test_ntp_client_active_true_drifts_to_false():
     outcomes = compute(state, INTENT)
 
     # THEN the drifted key is applied via the API — no restart needed
-    assert outcomes == (SetFtlConfig(password=PASSWORD, config=(("ntp.sync.active", False),)),)
+    assert outcomes == (SetFTLConfig(password=PASSWORD, config=(("ntp.sync.active", False),)),)
 
 
 def test_ntp_client_active_none_drifts_to_false():
@@ -771,7 +799,7 @@ def test_ntp_client_active_none_drifts_to_false():
     # THEN unknown drifts to the correction — the read-back after the
     # PATCH adjudicates, same as the NTP server's tri-state
     outcomes = compute(state, INTENT)
-    assert outcomes == (SetFtlConfig(password=PASSWORD, config=(("ntp.sync.active", False),)),)
+    assert outcomes == (SetFTLConfig(password=PASSWORD, config=(("ntp.sync.active", False),)),)
 
 
 # -- The per-architecture pin (ADR-0010). ------------------------------
@@ -840,12 +868,12 @@ def test_disconnected_plugs_yield_connectplugs_and_restartftl():
 
     # THEN the two missing plugs are connected, and because capability
     # warnings clear only after a restart, FTL is restarted — and the
-    # restart is gated: the API is down until it comes back, so AwaitApi
+    # restart is gated: the API is down until it comes back, so AwaitAPI
     # follows rather than leaving an unguarded bounce.
     assert outcomes == (
         ConnectPlugs(plugs=("process-control", "time-control")),
-        RestartFtl(reason="connecting plugs clears capability warnings only after a restart"),
-        AwaitApi(),
+        RestartFTL(reason="connecting plugs clears capability warnings only after a restart"),
+        AwaitAPI(),
     )
 
 
@@ -909,10 +937,10 @@ def test_gravity_schedule_in_bootstrap():
     # WHEN a fresh machine is bootstrapped
     outcomes = compute(SnapAbsent(), intent)
 
-    # THEN WriteGravityTimer appears after SetFtlConfig
+    # THEN WriteGravityTimer appears after SetFTLConfig
     kinds = [type(o) for o in outcomes]
     assert WriteGravityTimer in kinds
-    assert kinds.index(SetFtlConfig) < kinds.index(WriteGravityTimer)
+    assert kinds.index(SetFTLConfig) < kinds.index(WriteGravityTimer)
 
 
 def test_unsetting_the_schedule_removes_the_drop_in():
@@ -948,17 +976,17 @@ def test_disconnected_plugs_with_ftl_not_active_skips_restart():
     # WHEN the plan is computed
     outcomes = compute(state, INTENT)
 
-    # THEN the missing plugs are connected, but StartFtl is NOT emitted
+    # THEN the missing plugs are connected, but StartFTL is NOT emitted
     # as a restart — it will be emitted by the separate ftl_active check
     # later in _converge. The restart guard only fires when FTL is
     # already running.
     kinds = [type(o) for o in outcomes]
     assert ConnectPlugs in kinds
-    assert RestartFtl not in kinds
-    # StartFtl appears once (from the ftl_active check), not twice
-    assert kinds.count(StartFtl) == 1
-    # The ConnectPlugs comes before the single StartFtl
-    assert kinds.index(ConnectPlugs) < kinds.index(StartFtl)
+    assert RestartFTL not in kinds
+    # StartFTL appears once (from the ftl_active check), not twice
+    assert kinds.count(StartFTL) == 1
+    # The ConnectPlugs comes before the single StartFTL
+    assert kinds.index(ConnectPlugs) < kinds.index(StartFTL)
 
 
 # -- Stage 7.b: DHCP server mode. --------------------------------------
@@ -986,14 +1014,14 @@ def test_dhcp_first_enable_orders_pool_before_active():
     # WHEN the plan is computed with DHCP enabled
     outcomes = compute(state, DHCP_INTENT)
 
-    # THEN the pool SetFtlConfig (contains dhcp.start) strictly
-    # precedes the active SetFtlConfig (contains dhcp.active)
-    set_ftl_indices = [i for i, o in enumerate(outcomes) if isinstance(o, SetFtlConfig)]
+    # THEN the pool SetFTLConfig (contains dhcp.start) strictly
+    # precedes the active SetFTLConfig (contains dhcp.active)
+    set_ftl_indices = [i for i, o in enumerate(outcomes) if isinstance(o, SetFTLConfig)]
     assert len(set_ftl_indices) >= 2
     pool_step = outcomes[set_ftl_indices[0]]
     active_step = outcomes[set_ftl_indices[1]]
-    assert isinstance(pool_step, SetFtlConfig)
-    assert isinstance(active_step, SetFtlConfig)
+    assert isinstance(pool_step, SetFTLConfig)
+    assert isinstance(active_step, SetFTLConfig)
     assert any(k == "dhcp.start" for k, _ in pool_step.config)
     assert any(k == "dhcp.active" for k, _ in active_step.config)
     assert set_ftl_indices[0] < set_ftl_indices[1]
@@ -1012,7 +1040,7 @@ def test_dhcp_enable_with_pool_already_matching_emits_active_only():
     outcomes = compute(state, DHCP_INTENT)
 
     # THEN only the active step is emitted
-    set_ftls = [o for o in outcomes if isinstance(o, SetFtlConfig)]
+    set_ftls = [o for o in outcomes if isinstance(o, SetFTLConfig)]
     assert len(set_ftls) == 1
     assert set_ftls[0].config == (("dhcp.active", True),)
 
@@ -1035,7 +1063,7 @@ def test_dhcp_pool_drift_with_active_true_emits_pool_only():
     outcomes = compute(state, DHCP_INTENT)
 
     # THEN only the pool step is emitted
-    set_ftls = [o for o in outcomes if isinstance(o, SetFtlConfig)]
+    set_ftls = [o for o in outcomes if isinstance(o, SetFTLConfig)]
     assert len(set_ftls) == 1
     assert any(k == "dhcp.start" for k, _ in set_ftls[0].config)
 
@@ -1059,12 +1087,12 @@ def test_dhcp_first_enable_waits_for_the_bind():
 
     # THEN the last DHCP outcome is the bind wait, after the active
     # PATCH
-    dhcp_outcomes = [o for o in outcomes if isinstance(o, (SetFtlConfig, WaitForDhcpBind))]
+    dhcp_outcomes = [o for o in outcomes if isinstance(o, (SetFTLConfig, WaitForDhcpBind))]
     assert isinstance(dhcp_outcomes[-1], WaitForDhcpBind)
     active_index = next(
         i
         for i, o in enumerate(dhcp_outcomes)
-        if isinstance(o, SetFtlConfig) and any(k == "dhcp.active" for k, _ in o.config)
+        if isinstance(o, SetFTLConfig) and any(k == "dhcp.active" for k, _ in o.config)
     )
     assert active_index < len(dhcp_outcomes) - 1
 
@@ -1122,7 +1150,7 @@ def test_dhcp_disable_with_active_true_emits_active_false():
     outcomes = compute(state, INTENT)
 
     # THEN the active-false step is emitted
-    set_ftls = [o for o in outcomes if isinstance(o, SetFtlConfig)]
+    set_ftls = [o for o in outcomes if isinstance(o, SetFTLConfig)]
     assert len(set_ftls) == 1
     assert set_ftls[0].config == (("dhcp.active", False),)
 
@@ -1136,7 +1164,7 @@ def test_dhcp_disabled_with_active_none_emits_active_false():
     outcomes = compute(state, INTENT)
 
     # THEN the active-false step is emitted — unknown is not False
-    set_ftls = [o for o in outcomes if isinstance(o, SetFtlConfig)]
+    set_ftls = [o for o in outcomes if isinstance(o, SetFTLConfig)]
     assert len(set_ftls) == 1
     assert set_ftls[0].config == (("dhcp.active", False),)
 
@@ -1153,10 +1181,10 @@ def test_dhcp_enabled_converged_yields_no_dhcp_steps():
     # WHEN the plan is computed
     outcomes = compute(state, DHCP_INTENT)
 
-    # THEN no SetFtlConfig for DHCP is emitted
+    # THEN no SetFTLConfig for DHCP is emitted
     dhcp_keys = {"dhcp.start", "dhcp.end", "dhcp.router", "dhcp.netmask", "dhcp.active"}
     for o in outcomes:
-        if isinstance(o, SetFtlConfig):
+        if isinstance(o, SetFTLConfig):
             for k, _ in o.config:
                 assert k not in dhcp_keys
 
@@ -1177,7 +1205,7 @@ def test_dhcp_unservable_skips_dhcp_steps():
     # the Blocked message from the same state
     dhcp_keys = {"dhcp.start", "dhcp.end", "dhcp.router", "dhcp.netmask", "dhcp.active"}
     for o in outcomes:
-        if isinstance(o, SetFtlConfig):
+        if isinstance(o, SetFTLConfig):
             for k, _ in o.config:
                 assert k not in dhcp_keys
 
@@ -1210,9 +1238,9 @@ def test_first_dhcp_enable_with_missing_plugs_gates_restart_before_patch():
     """The plug-drift restart is gated before the DHCP PATCHes.
 
     The first DHCP enable on a machine whose DHCP plugs are missing
-    emits ConnectPlugs + RestartFtl (plug drift) followed by the DHCP
-    PATCHes. The restart leaves the API down, so AwaitApi must sit
-    between RestartFtl and the first SetFtlConfig — without it the
+    emits ConnectPlugs + RestartFTL (plug drift) followed by the DHCP
+    PATCHes. The restart leaves the API down, so AwaitAPI must sit
+    between RestartFTL and the first SetFTLConfig — without it the
     first enable goes Blocked with an unreachable-API error (the NTP
     restart already had this gate; the plug-drift restart is the same
     class).
@@ -1228,7 +1256,7 @@ def test_first_dhcp_enable_with_missing_plugs_gates_restart_before_patch():
     # WHEN the plan is computed with DHCP enabled
     outcomes = compute(state, DHCP_INTENT)
 
-    # THEN ConnectPlugs carries the DHCP plugs, and RestartFtl follows
+    # THEN ConnectPlugs carries the DHCP plugs, and RestartFTL follows
     kinds = [type(o) for o in outcomes]
     assert ConnectPlugs in kinds
     connect_idx = kinds.index(ConnectPlugs)
@@ -1236,15 +1264,15 @@ def test_first_dhcp_enable_with_missing_plugs_gates_restart_before_patch():
     assert isinstance(connect, ConnectPlugs)
     assert "network-control" in connect.plugs
     assert "firewall-control" in connect.plugs
-    assert RestartFtl in kinds
+    assert RestartFTL in kinds
     # The restart leaves the API down, so the DHCP PATCHes that follow
-    # must be gated: AwaitApi sits between RestartFtl and the first
-    # SetFtlConfig, or the first enable goes Blocked with an
+    # must be gated: AwaitAPI sits between RestartFTL and the first
+    # SetFTLConfig, or the first enable goes Blocked with an
     # unreachable-API error (the NTP restart already had this gate; the
     # plug-drift restart is the same class).
-    restart_idx = kinds.index(RestartFtl)
-    await_idx = kinds.index(AwaitApi)
-    first_set_ftl = next(i for i, o in enumerate(outcomes) if isinstance(o, SetFtlConfig))
+    restart_idx = kinds.index(RestartFTL)
+    await_idx = kinds.index(AwaitAPI)
+    first_set_ftl = next(i for i, o in enumerate(outcomes) if isinstance(o, SetFTLConfig))
     assert restart_idx < await_idx < first_set_ftl
 
 
@@ -1364,7 +1392,7 @@ def test_dhcp_does_not_appear_in_bootstrap():
     # THEN no bootstrap step touches a DHCP key
     dhcp_keys = {"dhcp.start", "dhcp.end", "dhcp.router", "dhcp.netmask", "dhcp.active"}
     for o in outcomes:
-        if isinstance(o, SetFtlConfig):
+        if isinstance(o, SetFTLConfig):
             for k, _ in o.config:
                 assert k not in dhcp_keys
 
@@ -1427,7 +1455,7 @@ def test_dhcp_port_blocked_false_when_ftl_down_and_port_free():
     """Active + FTL down + 67 free → False (no port conflict)."""
     # GIVEN DHCP active but FTL down with 67/udp free
     state = converged(dhcp_active=True, ftl_active=False, port67_free=True)
-    # THEN the gate does not fire — StartFtl owns that state
+    # THEN the gate does not fire — StartFTL owns that state
     assert dhcp_port_blocked(state, DHCP_INTENT) is False
 
 
@@ -1436,7 +1464,7 @@ def test_dhcp_port_blocked_fires_when_ftl_down_and_not_active_and_port_taken():
 
     The first-enable case with the daemon down: FTL cannot be the
     port holder, so enabling would crash-loop it, and the gate must
-    fire with the port remedy rather than let StartFtl push first.
+    fire with the port remedy rather than let StartFTL push first.
     """
     # GIVEN DHCP enabled in intent, not yet active, FTL down, 67 held
     state = converged(dhcp_active=False, ftl_active=False, port67_free=False)
@@ -1445,7 +1473,7 @@ def test_dhcp_port_blocked_fires_when_ftl_down_and_not_active_and_port_taken():
 
 
 def test_dhcp_port_blocked_false_when_ftl_down_and_not_active_and_port_free():
-    """Not active + FTL down + 67 free → False (StartFtl owns it)."""
+    """Not active + FTL down + 67 free → False (StartFTL owns it)."""
     # GIVEN DHCP enabled in intent, not yet active, FTL down, 67 free
     state = converged(dhcp_active=False, ftl_active=False, port67_free=True)
     # THEN the gate does not fire — the daemon is down, not conflicted
@@ -1476,7 +1504,7 @@ def test_dhcp_port_blocked_skips_dhcp_steps():
     # THEN no DHCP step is emitted — enabling would crash-loop FTL
     dhcp_keys = {"dhcp.start", "dhcp.end", "dhcp.router", "dhcp.netmask", "dhcp.active"}
     for o in outcomes:
-        if isinstance(o, SetFtlConfig):
+        if isinstance(o, SetFTLConfig):
             for k, _ in o.config:
                 assert k not in dhcp_keys
 
@@ -1686,3 +1714,246 @@ def test_password_problem_names_only_the_actionable_cases(
     else:
         assert problem is not None
         assert expected in problem
+
+
+# -- Stage 8: TLS certificates. ----------------------------------------
+
+LEAF = "-----BEGIN CERTIFICATE-----\nleaf\n-----END CERTIFICATE-----"
+CHAIN = "-----BEGIN CERTIFICATE-----\nchain\n-----END CERTIFICATE-----"
+KEY = "-----BEGIN PRIVATE KEY-----\nkey\n-----END PRIVATE KEY-----"
+TLS_PEM = assemble_tls_pem(LEAF, [CHAIN], KEY)
+TLS_DIGEST = pem_digest(TLS_PEM)
+CHARM_PATH = TLS_CHARM_PEM_SANDBOX
+
+
+def test_tls_off_converged_yields_noop():
+    """A converged machine with no TLS relation yields Noop."""
+    # GIVEN a converged machine with the FTL default cert path and no
+    # charm PEM
+    state = converged(tls_cert_path=FTL_DEFAULT_TLS_CERT, tls_charm_pem_digest=None)
+    intent = PiholeIntent(admin_password=PASSWORD, tls=TLSOff())
+
+    # WHEN the outcome is computed
+    outcomes = compute(state, intent)
+
+    # THEN nothing happens
+    assert outcomes == (Noop(),)
+
+
+def test_tls_off_with_charm_path_configured_reverts():
+    """TLSOff with the charm path configured reverts to default."""
+    # GIVEN a machine where webserver.tls.cert still points at the charm
+    # PEM and the file is still on disk
+    state = converged(tls_cert_path=CHARM_PATH, tls_charm_pem_digest=TLS_DIGEST)
+    intent = PiholeIntent(admin_password=PASSWORD, tls=TLSOff())
+
+    # WHEN the outcome is computed
+    outcomes = compute(state, intent)
+
+    # THEN the config is reverted to the FTL default AND the file is
+    # removed
+    assert (
+        SetFTLConfig(config=((TLS_CERT_KEY, FTL_DEFAULT_TLS_CERT),), password=PASSWORD) in outcomes
+    )
+    assert RemoveTLSCertificate() in outcomes
+
+
+def test_tls_off_with_charm_path_but_no_file_just_reverts_config():
+    """TLSOff with charm path configured but file already gone."""
+    # GIVEN a machine where the path is still the charm's but the file
+    # was already deleted
+    state = converged(tls_cert_path=CHARM_PATH, tls_charm_pem_digest=None)
+    intent = PiholeIntent(admin_password=PASSWORD, tls=TLSOff())
+
+    # WHEN the outcome is computed
+    outcomes = compute(state, intent)
+
+    # THEN only the config is reverted; no file to remove
+    assert (
+        SetFTLConfig(config=((TLS_CERT_KEY, FTL_DEFAULT_TLS_CERT),), password=PASSWORD) in outcomes
+    )
+    assert RemoveTLSCertificate() not in outcomes
+
+
+def test_tls_pending_yields_noop():
+    """TLSPending yields no outcomes while waiting for the provider."""
+    # GIVEN a converged machine with no TLS relation yet
+    state = converged()
+    intent = PiholeIntent(admin_password=PASSWORD, tls=TLSPending())
+
+    # WHEN the outcome is computed
+    outcomes = compute(state, intent)
+
+    # THEN nothing happens — the charm is waiting
+    assert outcomes == (Noop(),)
+
+
+def test_tls_ready_first_apply_writes_file_before_patch():
+    """The PEM file is written BEFORE the config PATCH.
+
+    The PATCH auto-restarts FTL and must pick up the new file. See
+    ADR-0011 §4.4.
+    """
+    # GIVEN a machine with no TLS configured
+    state = converged(tls_cert_path=FTL_DEFAULT_TLS_CERT, tls_charm_pem_digest=None)
+    intent = PiholeIntent(admin_password=PASSWORD, tls=TLSReady(pem=TLS_PEM))
+
+    # WHEN the outcome is computed
+    outcomes = compute(state, intent)
+
+    # THEN WriteTLSCertificate comes before SetFTLConfig for the cert
+    # path, and VerifyServedTLS comes after
+    write_idx = _index_of(WriteTLSCertificate, outcomes)
+    config_idx = _index_of(SetFTLConfig, outcomes)
+    verify_idx = _index_of(VerifyServedTLS, outcomes)
+    assert write_idx is not None
+    assert config_idx is not None
+    assert verify_idx is not None
+    assert write_idx < config_idx < verify_idx
+    # AND the SetFTLConfig carries the real admin password, not an
+    # empty string — every config PATCH authenticates with it
+    # (snap-constraints §7.2.8).
+    config_outcome = outcomes[config_idx]
+    assert isinstance(config_outcome, SetFTLConfig)
+    assert config_outcome.password == PASSWORD
+
+
+def test_tls_ready_converged_yields_noop():
+    """A machine already serving the charm certificate yields Noop."""
+    # GIVEN a machine where the cert path and file digest already match
+    state = converged(tls_cert_path=CHARM_PATH, tls_charm_pem_digest=TLS_DIGEST)
+    intent = PiholeIntent(admin_password=PASSWORD, tls=TLSReady(pem=TLS_PEM))
+
+    # WHEN the outcome is computed
+    outcomes = compute(state, intent)
+
+    # THEN nothing happens
+    assert outcomes == (Noop(),)
+
+
+def test_tls_content_only_drift_emits_write_and_restart():
+    """Content-only drift emits WriteTLSCertificate + RestartFTL.
+
+    No config change, so no automatic restart — the explicit
+    restart is needed because there is no hot reload
+    (snap-constraints §5.3).
+    """
+    # GIVEN a machine where the cert path is correct but the file
+    # content has changed (renewal)
+    old_digest = pem_digest("old pem content\n")
+    state = converged(tls_cert_path=CHARM_PATH, tls_charm_pem_digest=old_digest)
+    intent = PiholeIntent(admin_password=PASSWORD, tls=TLSReady(pem=TLS_PEM))
+
+    # WHEN the outcome is computed
+    outcomes = compute(state, intent)
+
+    # THEN the file is rewritten, FTL is restarted, and the served cert
+    # is verified — but no config PATCH (path unchanged)
+    assert WriteTLSCertificate(pem=TLS_PEM) in outcomes
+    assert (
+        RestartFTL(reason="the TLS certificate changed; FTL needs a restart to serve it")
+        in outcomes
+    )
+    assert VerifyServedTLS() in outcomes
+    # No SetFTLConfig for the cert path — it already matches
+    configs = [o for o in outcomes if isinstance(o, SetFTLConfig)]
+    assert not any(TLS_CERT_KEY in dict(c.config) for c in configs)
+
+
+def test_tls_path_only_drift_emits_config_patch_and_verify():
+    """Path drift emits SetFTLConfig + VerifyServedTLS."""
+    # GIVEN a machine where the file is already written but the config
+    # still points at the default
+    state = converged(tls_cert_path=FTL_DEFAULT_TLS_CERT, tls_charm_pem_digest=TLS_DIGEST)
+    intent = PiholeIntent(admin_password=PASSWORD, tls=TLSReady(pem=TLS_PEM))
+
+    # WHEN the outcome is computed
+    outcomes = compute(state, intent)
+
+    # THEN the config is PATCHed and the served cert verified — no file
+    # write needed
+    assert WriteTLSCertificate(pem=TLS_PEM) not in outcomes
+    assert SetFTLConfig(config=((TLS_CERT_KEY, CHARM_PATH),), password=PASSWORD) in outcomes
+    assert VerifyServedTLS() in outcomes
+
+
+def test_tls_pending_status_is_maintenance():
+    """TLSPending produces Maintenance naming the provider."""
+    # GIVEN a converged machine with a pending TLS relation
+    state = converged()
+    intent = PiholeIntent(admin_password=PASSWORD, tls=TLSPending())
+
+    # WHEN the status is decided
+    report = status_plan(state, intent, failure=None)
+
+    # THEN the status is Maintenance, not Active
+    statuses = report.statuses
+    assert any(
+        isinstance(s, Maintenance) and "waiting for a TLS certificate" in s.message
+        for s in statuses
+    )
+
+
+def test_tls_pending_with_provider_error_is_blocked():
+    """TLSPending with a provider error produces Blocked."""
+    # GIVEN a converged machine with a denied TLS request
+    state = converged()
+    error_msg = (
+        "TLS certificate request denied by provider 'self-signed-certificates': IP not allowed"
+    )
+    intent = PiholeIntent(admin_password=PASSWORD, tls=TLSPending(provider_error=error_msg))
+
+    # WHEN the status is decided
+    report = status_plan(state, intent, failure=None)
+
+    # THEN the status is Blocked with the provider's message verbatim
+    statuses = report.statuses
+    assert any(isinstance(s, Blocked) and error_msg in s.message for s in statuses)
+
+
+def test_tls_pending_without_error_is_maintenance():
+    """TLSPending without a provider error produces Maintenance."""
+    # GIVEN a converged machine with a pending (not denied) TLS request
+    state = converged()
+    intent = PiholeIntent(admin_password=PASSWORD, tls=TLSPending())
+
+    # WHEN the status is decided
+    report = status_plan(state, intent, failure=None)
+
+    # THEN the status is Maintenance, not Blocked
+    statuses = report.statuses
+    assert not any(isinstance(s, Blocked) for s in statuses)
+    assert any(
+        isinstance(s, Maintenance) and "waiting for a TLS certificate" in s.message
+        for s in statuses
+    )
+
+
+def test_assemble_tls_pem_order():
+    """The PEM assembler puts leaf, chain, and key in that order."""
+    pem = assemble_tls_pem(LEAF, [CHAIN], KEY)
+    leaf_pos = pem.index("-----BEGIN CERTIFICATE-----")
+    chain_pos = pem.index("-----BEGIN CERTIFICATE-----", leaf_pos + 1)
+    key_pos = pem.index("-----BEGIN PRIVATE KEY-----")
+    assert leaf_pos < chain_pos < key_pos
+
+
+def test_pem_digest_is_deterministic():
+    """The same PEM always produces the same digest."""
+    assert pem_digest(TLS_PEM) == pem_digest(TLS_PEM)
+
+
+def test_pem_digest_differs_for_different_content():
+    """Different PEM content produces different digests."""
+    other = assemble_tls_pem(
+        "-----BEGIN CERTIFICATE-----\nother\n-----END CERTIFICATE-----", [], KEY
+    )
+    assert pem_digest(TLS_PEM) != pem_digest(other)
+
+
+def _index_of(outcome_type: type[PiholeOutcome], outcomes: Sequence[PiholeOutcome]) -> int | None:
+    """Return the index of the first outcome of the given type."""
+    for i, o in enumerate(outcomes):
+        if isinstance(o, outcome_type):
+            return i
+    return None

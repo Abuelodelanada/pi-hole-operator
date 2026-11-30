@@ -1,7 +1,7 @@
 # Implementation roadmap
 
 **Status:** Accepted — each stage's acceptance block records its own state
-**Last updated:** 2026-09-23
+**Last updated:** 2026-11-27
 **Audience:** `charm-engineer`
 
 Staged delivery plan for the charm specified in
@@ -534,6 +534,68 @@ Two design consequences for 7.b, from the same spike:
       bounded bind wait (SF2) landed after the fifth pass and was reviewed as
       part of it; the user chose the wait over accepting the transient-Blocked
       window as debt.
+
+---
+
+## Stage 8 — TLS certificates for the admin UI
+
+**Goal:** a certificate a browser accepts, from whichever CA the operator
+integrates — and the snap's self-signed baseline when they integrate none.
+
+**Reference:** [ADR-0011](adr/0011-tls-certificates-for-the-admin-ui.md),
+[snap-constraints §5.3](snap-constraints.md),
+[ADR-0006 §2.8](adr/0006-configuration-surface.md)
+
+**Deliverables**
+
+- `requires: certificates` — `interface: tls-certificates`, `limit: 1`,
+  `optional: true` (ADR-0011 §4.1). The charm's first `requires` endpoint.
+- `charmlibs-interfaces-tls-certificates` in `pyproject.toml` — PyPI, not
+  `charm-libs`; the Charmhub v4 library is deprecated in its favour
+  (ADR-0011 §4.2). Regenerate `uv.lock`.
+- Requirer instantiated in `__init__` (`Mode.UNIT`), CSR identity = the unit's
+  IP as SAN plus `pi.hole`, **zero config options** (ADR-0011 §4.3). The
+  `certificates` relation events and `certificate_available` observed into
+  `_reconcile` — all deferrable, no dedicated handlers.
+- `TLSOff | TLSPending | TLSReady` nested ADT on the intent;
+  `webserver.tls.cert` rides the existing config drift machinery;
+  `WriteTLSCertificate` / `RemoveTLSCertificate` / `VerifyServedTLS` outcomes;
+  **file before PATCH**; explicit `RestartFTL` on content-only drift
+  (ADR-0011 §4.4).
+- Charm-owned `$SNAP_DATA/etc/pihole/tls-charm.pem`, mode `0600` — never the
+  launcher's `tls.pem` (ADR-0011 §4.4).
+- Revert on relation removal: PATCH back to the default path, delete the file,
+  FTL self-signs again — the unit stays `Active`.
+
+**Tests**
+
+- Pure: the TLS intent truth table — no relation / relation without a cert /
+  path drift / content-only drift / converged / revert — as assertions on
+  `compute` output. No mocks.
+- Pure: `WriteTlsCertificate` precedes the config PATCH in the outcome
+  sequence, and content-only drift emits `RestartFtl` — the no-hot-reload
+  consequence (snap-constraints §5.3) encoded in data.
+- Workload: the PEM lands `0600` with leaf+chain+key order and is read back;
+  `VerifyServedTls` compares the served serial and raises on mismatch — the
+  rule-6 gate.
+- Charm: a `certificates` relation backed by a real mini-CA fixture (the
+  requirer generates a real key and CSR; the fixture signs it) — status
+  transitions, and idempotence: a second reconcile writes nothing.
+- Charm: `TLSPending` → `Maintenance`, or `Blocked` naming the provider when
+  the provider reports a request error (ADR-0011 §4.4, amended 2026-11-27);
+  relation removed → revert outcomes and `Active`.
+- Integration: deploy `self-signed-certificates-operator`, integrate, and
+  assert the **served** certificate on 443 — serial via `openssl s_client`,
+  not the file, not an exit code — matches the relation's. Then remove the
+  relation and assert the served certificate is FTL's own again, unit `Active`.
+
+**Acceptance**
+
+- [ ] `tox -e lint,static,unit` green; `tox -e flaplint` shows no new
+      high-confidence findings.
+- [ ] The charm still reaches `ActiveStatus` with **zero relations**.
+- [ ] The integration pair above green on LXD.
+- [ ] `charm-reviewer` clean.
 
 ---
 

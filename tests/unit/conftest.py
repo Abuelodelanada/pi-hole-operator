@@ -110,6 +110,8 @@ def mock_pihole(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     mock.dhcp_active.return_value = False
     mock.dhcp_pool.return_value = None
     mock.machine_ipv4_addresses.return_value = frozenset()
+    mock.tls_cert_path.return_value = None
+    mock.tls_charm_pem_digest.return_value = None
     mock.snap_check.return_value = pihole_state.SnapCheckOk()
     monkeypatch.setattr(charm.pihole, "Pihole", lambda: mock)
     return mock
@@ -119,13 +121,13 @@ def api_facts(
     admin_password: pihole_state.AdminPasswordState | None = None,
     *,
     api_ready: bool = True,
-) -> pihole_state.ApiFacts:
+) -> pihole_state.APIFacts:
     """Build the two API facts, defaulting to a converged machine.
 
     They come from one call because one `/api/auth` session answers
     both, so a test that drifts either one says so here.
     """
-    return pihole_state.ApiFacts(
+    return pihole_state.APIFacts(
         admin_password=admin_password or pihole_state.PasswordAccepted(),
         api_ready=api_ready,
     )
@@ -445,15 +447,15 @@ class FakeError:
         )
 
 
-type ApiOutcome = HttpReply | FakeError | Exception
+type APIOutcome = HttpReply | FakeError | Exception
 """What a scripted route answers with: a reply, an error, or a fault."""
 
 
 class FakeApi:
     """A stand-in for `urlopen`, routed by method and path."""
 
-    def __init__(self, routes: Mapping[str, ApiOutcome]) -> None:
-        self.routes: dict[str, ApiOutcome] = dict(routes)
+    def __init__(self, routes: Mapping[str, APIOutcome]) -> None:
+        self.routes: dict[str, APIOutcome] = dict(routes)
         self.requests: list[RecordedRequest] = []
 
     def __call__(
@@ -485,7 +487,7 @@ def http_error(code: int, payload: object = None) -> FakeError:
     return FakeError(code=code, payload=payload)
 
 
-Routes = dict[str, ApiOutcome]
+Routes = dict[str, APIOutcome]
 """A scripted API, keyed by `METHOD path`."""
 
 PASSWORD = "an-admin-password"
@@ -624,7 +626,7 @@ def workload(
         # both bounded waits (API readiness, DHCP bind) are a deadline
         # plus a sleep, and a test that fakes one without the other
         # measures wall-clock time by accident.
-        api=ftl_api.FtlApi(snap_data=snap_data, sleep=clock.sleep, monotonic=clock.monotonic),
+        api=ftl_api.FTLApi(snap_data=snap_data, sleep=clock.sleep, monotonic=clock.monotonic),
         monotonic=clock.monotonic,
         sleep=clock.sleep,
     )

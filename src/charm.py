@@ -2,8 +2,8 @@
 
 """Charmed operator for Pi-hole v6 on Ubuntu machines.
 
-See ADR-0003 for the reconcile pattern and ADR-0005 for the
-install order.
+See ADR-0003 for the reconcile pattern, ADR-0005 for the
+install order, and ADR-0011 for TLS certificates.
 """
 
 import logging
@@ -11,6 +11,7 @@ import secrets
 from typing import assert_never
 
 import ops
+from charmlibs.interfaces import tls_certificates
 from charms.grafana_agent.v0.cos_agent import (  # pyright: ignore[reportMissingTypeStubs]
     COSAgentProvider,
 )
@@ -30,6 +31,13 @@ ADMIN_PASSWORD_BYTES = 24
 
 WORKLOAD_ERRORS = (pihole.PiholeError, resolved.ResolvedError)
 """Failures a human can act on, rather than bugs in our own code."""
+
+CERTIFICATES_RELATION = "certificates"
+"""The requires endpoint declared in charmcraft.yaml. A declaration,
+not a derivation: nothing can hand the name to Python — ops keys
+`model.relations`, `on[...]` and bindings by it, and the requirer
+takes it as an argument — so this constant is the one place the code
+repeats it. See ADR-0011 §4.1."""
 
 
 class PiholeCharm(ops.CharmBase):
@@ -51,8 +59,18 @@ class PiholeCharm(ops.CharmBase):
             refresh_events=[self.on.config_changed, self.on.upgrade_charm],
         )
 
+        # TLS certificates requirer. See ADR-0011 §4.2-4.3.
+        self._tls = tls_certificates.TLSCertificatesRequiresV4(
+            self,
+            relationship_name=CERTIFICATES_RELATION,
+            certificate_requests=self._tls_certificate_requests(),
+            mode=tls_certificates.Mode.UNIT,
+        )
+
         # Every deferrable event converges the same way, so they all
-        # land in the same handler. See ADR-0003 section 2.1.
+        # land in the same handler — the charm's lifecycle events
+        # (ADR-0003 section 2.1), the certificates relation events,
+        # and the requirer library's events (rule 1).
         for event in (
             self.on.install,
             self.on.start,
@@ -61,6 +79,11 @@ class PiholeCharm(ops.CharmBase):
             self.on.update_status,
             self.on.leader_elected,
             self.on.secret_changed,
+            self.on[CERTIFICATES_RELATION].relation_created,
+            self.on[CERTIFICATES_RELATION].relation_changed,
+            self.on[CERTIFICATES_RELATION].relation_broken,
+            self._tls.on.certificate_available,
+            self._tls.on.certificate_denied,
         ):
             framework.observe(event, self._reconcile)
 
@@ -93,7 +116,11 @@ class PiholeCharm(ops.CharmBase):
         # Error state needs `--force`, which skips the `remove`
         # handler. See ADR-0005 §2.9.
         try:
-            match _intent_from(self._ensure_password(), config):
+            match _intent_from(
+                config=config,
+                secrets=self._ensure_password(),
+                relations=self._tls_intent(),
+            ):
                 case pihole_state.NoIntentYet():
                     logger.info("no admin password available yet; waiting for the leader")
                     return
@@ -133,13 +160,13 @@ class PiholeCharm(ops.CharmBase):
                 self._pihole.set_ntp_server(active=active)
             case pihole_state.SetAdminPassword(password=password):
                 self._pihole.set_password(password)
-            case pihole_state.StartFtl():
+            case pihole_state.StartFTL():
                 self._pihole.start(enable=True)
-            case pihole_state.RestartFtl():
+            case pihole_state.RestartFTL():
                 self._pihole.restart()
-            case pihole_state.AwaitApi(timeout=timeout):
+            case pihole_state.AwaitAPI(timeout=timeout):
                 self._pihole.await_api(timeout)
-            case pihole_state.SetFtlConfig(config=config, password=password):
+            case pihole_state.SetFTLConfig(config=config, password=password):
                 self._pihole.apply_ftl_config(password=password, config=dict(config))
             case pihole_state.WaitForDhcpBind(timeout=timeout):
                 self._pihole.wait_for_dhcp_bind(timeout)
@@ -147,6 +174,12 @@ class PiholeCharm(ops.CharmBase):
                 self._pihole.write_gravity_timer(schedule)
             case pihole_state.RemoveGravityTimer():
                 self._pihole.remove_gravity_timer()
+            case pihole_state.WriteTLSCertificate(pem=pem):
+                self._pihole.write_tls_certificate(pem)
+            case pihole_state.RemoveTLSCertificate():
+                self._pihole.remove_tls_certificate()
+            case pihole_state.VerifyServedTLS(timeout=timeout):
+                self._pihole.verify_served_tls(timeout)
             case pihole_state.Noop():
                 logger.debug("converged: nothing to do.")
             case _ as unreachable:
@@ -178,7 +211,11 @@ class PiholeCharm(ops.CharmBase):
         converts, and adds. See ADR-0005 §2.4 and ADR-0006 §2.9.
         """
         config = self.load_config(pihole_config.PiholeConfig, errors="blocked")
-        match _intent_from(self._read_password(), config):
+        match _intent_from(
+            config=config,
+            secrets=self._read_password(),
+            relations=self._tls_intent(),
+        ):
             case pihole_state.NoIntentYet():
                 report = pihole_state.status_without_intent(self._reconcile_failure)
             case pihole_state.PiholeIntent() as intent:
@@ -362,19 +399,90 @@ class PiholeCharm(ops.CharmBase):
                 remedy="check `juju secrets` and that this unit is the leader",
             )
 
+    def _tls_certificate_requests(
+        self,
+    ) -> list[tls_certificates.CertificateRequestAttributes]:
+        """Build the CSR identity from this unit's address.
+
+        The ``certificates`` binding provides the address; when the
+        relation does not exist yet the binding is absent and the SANs
+        are empty — the library publishes nothing with zero relations.
+        See ADR-0011 §4.3.
+        """
+        sans_ip: set[str] = set()
+        try:
+            binding = self.model.get_binding(CERTIFICATES_RELATION)
+            addr = str(binding.network.bind_address)
+            if addr:
+                sans_ip.add(addr)
+        except ops.ModelError:
+            pass
+
+        return [
+            tls_certificates.CertificateRequestAttributes(
+                common_name=next(iter(sans_ip), ""),
+                sans_ip=sans_ip,
+                sans_dns={"pi.hole"},
+            )
+        ]
+
+    def _tls_intent(self) -> pihole_state.TLSIntent:
+        """Build the TLS slice of intent from relation state.
+
+        Read-only: safe to call from ``collect_unit_status``. See
+        ADR-0011 §4.4.
+        """
+        if not self.model.relations.get(CERTIFICATES_RELATION):
+            return pihole_state.TLSOff()
+
+        # Provider-side request errors surface as Blocked naming the
+        # provider and carrying its message verbatim. They self-clear:
+        # if the provider later succeeds the cert arrives and the unit
+        # returns to Active. See ADR-0011 §4.4.
+
+        if errors := self._tls.get_request_errors():
+            provider_error = errors[0].error
+            provider_name = provider_error.provider or CERTIFICATES_RELATION
+            message = (
+                f"TLS certificate request denied by provider "
+                f"'{provider_name}': {provider_error.message}"
+            )
+            return pihole_state.TLSPending(provider_error=message)
+
+        assigned, _key = self._tls.get_assigned_certificates(mode=tls_certificates.Mode.UNIT)
+        if not assigned:
+            return pihole_state.TLSPending()
+
+        # The first assigned certificate wins. See ADR-0011 §4.4.
+        provider_cert = assigned[0]
+        pem = pihole_state.assemble_tls_pem(
+            leaf=str(provider_cert.certificate),
+            chain=[str(cert) for cert in provider_cert.chain],
+            key=str(_key) if _key is not None else "",
+        )
+        return pihole_state.TLSReady(pem=pem)
+
 
 def _intent_from(
-    password: str | None,
     config: pihole_config.PiholeConfig,
+    secrets: str | None,
+    relations: pihole_state.TLSIntent,
 ) -> pihole_state.DeclaredIntent:
-    """Name what the charm can declare, given the password it holds.
+    """Assemble the intent from the three Juju sources.
 
-    `NoIntentYet` without a password — a follower waiting on the
-    leader. See ADR-0005 §2.6.
+    Each parameter is its source's contribution: `config` is the
+    validated model, `secrets` is the admin-password secret's
+    content (read or ensured by the caller — the rule-7 split),
+    and `relations` is the certificates relation's slice, parsed
+    by the requirer library. `NoIntentYet` without a password — a
+    follower waiting for the leader. See ADR-0005 §2.6 and
+    docs/pattern.md.
     """
-    if password is None:
+    if secrets is None:
         return pihole_state.NoIntentYet()
-    return pihole_state.PiholeIntent(admin_password=password, **config.intent_fields())
+    return pihole_state.PiholeIntent(
+        admin_password=secrets, tls=relations, **config.intent_fields()
+    )
 
 
 def _to_ops(status: pihole_state.UnitStatus) -> ops.StatusBase:

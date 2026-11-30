@@ -1,7 +1,7 @@
 """Tests for the FTL API client.
 
 The theme of this file is non-negotiable 6: **an exit code is never
-evidence.** `FtlApi` is constructed directly, with no snap involved,
+evidence.** `FTLApi` is constructed directly, with no snap involved,
 because it owns the session budget, the settle window and the retry
 semantics that most need a regression test. See ADR-0009 section 4.
 """
@@ -17,7 +17,7 @@ import pytest
 import ftl_api
 from pihole_state import (
     AdminPasswordState,
-    ApiFacts,
+    APIFacts,
     PasswordAccepted,
     PasswordRejected,
     PasswordUnset,
@@ -33,7 +33,7 @@ from tests.unit.conftest import (
     OLD_HASH,
     PASSWORD,
     SID,
-    ApiOutcome,
+    APIOutcome,
     FakeClock,
     FakeResponse,
     HttpReply,
@@ -45,9 +45,9 @@ from tests.unit.conftest import (
 
 
 @pytest.fixture
-def ftl(snap_data: pathlib.Path, clock: FakeClock) -> ftl_api.FtlApi:
+def ftl(snap_data: pathlib.Path, clock: FakeClock) -> ftl_api.FTLApi:
     """The API client wired to fakes, with nothing that waits."""
-    return ftl_api.FtlApi(snap_data=snap_data, sleep=clock.sleep, monotonic=clock.monotonic)
+    return ftl_api.FTLApi(snap_data=snap_data, sleep=clock.sleep, monotonic=clock.monotonic)
 
 
 # -- Reading an HTTP status. ------------------------------------------
@@ -121,7 +121,7 @@ def test_readiness_is_only_a_200_that_carries_a_blocking_state(
 
 
 def test_readiness_is_false_when_nothing_is_listening(
-    ftl: ftl_api.FtlApi,
+    ftl: ftl_api.FTLApi,
     snap_data: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -137,7 +137,7 @@ def test_readiness_is_false_when_nothing_is_listening(
 
 
 def test_readiness_is_false_when_the_answer_is_not_a_blocking_state(
-    ftl: ftl_api.FtlApi,
+    ftl: ftl_api.FTLApi,
     snap_data: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -154,7 +154,7 @@ def test_readiness_is_false_when_the_answer_is_not_a_blocking_state(
 
 
 def test_the_cli_password_is_re_read_on_every_call(
-    ftl: ftl_api.FtlApi,
+    ftl: ftl_api.FTLApi,
     snap_data: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -175,7 +175,7 @@ def test_the_cli_password_is_re_read_on_every_call(
 
 
 def test_the_api_is_asked_unauthenticated_when_there_is_no_cli_password(
-    ftl: ftl_api.FtlApi,
+    ftl: ftl_api.FTLApi,
     monkeypatch: pytest.MonkeyPatch,
 ):
     # GIVEN a machine where cli_pw does not exist yet
@@ -190,7 +190,7 @@ def test_the_api_is_asked_unauthenticated_when_there_is_no_cli_password(
 
 
 def test_readiness_spends_no_request_when_there_is_no_session(
-    ftl: ftl_api.FtlApi,
+    ftl: ftl_api.FTLApi,
     snap_data: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -211,7 +211,7 @@ def test_readiness_spends_no_request_when_there_is_no_session(
 
 
 def test_a_refused_cli_password_does_not_stop_the_readiness_check(
-    ftl: ftl_api.FtlApi,
+    ftl: ftl_api.FTLApi,
     snap_data: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -229,7 +229,7 @@ def test_a_refused_cli_password_does_not_stop_the_readiness_check(
 
 
 def test_a_session_that_cannot_be_deleted_is_not_fatal(
-    ftl: ftl_api.FtlApi,
+    ftl: ftl_api.FTLApi,
     snap_data: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -244,7 +244,7 @@ def test_a_session_that_cannot_be_deleted_is_not_fatal(
 
 
 def test_a_reply_that_is_not_json_is_not_mistaken_for_a_state(
-    ftl: ftl_api.FtlApi,
+    ftl: ftl_api.FTLApi,
     snap_data: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -261,7 +261,7 @@ def test_a_reply_that_is_not_json_is_not_mistaken_for_a_state(
 
 
 def test_a_204_logout_is_not_logged_as_a_broken_webserver(
-    ftl: ftl_api.FtlApi,
+    ftl: ftl_api.FTLApi,
     snap_data: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -295,12 +295,12 @@ def test_a_204_logout_is_not_logged_as_a_broken_webserver(
     ids=["BadStatusLine", "IncompleteRead", "RemoteDisconnected"],
 )
 def test_a_webserver_answering_garbage_is_unreachable_not_a_crash(
-    ftl: ftl_api.FtlApi,
+    ftl: ftl_api.FTLApi,
     snap_data: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     fault: Exception,
 ):
-    """The one exception in `FtlApi` that could reach the caller.
+    """The one exception in `FTLApi` that could reach the caller.
 
     ``http.client.HTTPException`` is **not** an ``OSError``, and
     FTL's webserver answers a malformed reply rather than nothing
@@ -342,10 +342,10 @@ def test_a_webserver_answering_garbage_is_unreachable_not_a_crash(
     ids=["200", "401", "429", "500", "unreachable"],
 )
 def test_the_password_oracle_reads_the_api_answer(
-    ftl: ftl_api.FtlApi,
+    ftl: ftl_api.FTLApi,
     snap_data: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
-    route: ApiOutcome,
+    route: APIOutcome,
     expected: object,
 ):
     # GIVEN a Pi-hole with a password set, answering in one of the ways
@@ -370,7 +370,7 @@ def test_the_password_oracle_reads_the_api_answer(
     ids=["missing", "unparseable", "wrong-shape"],
 )
 def test_an_unreadable_pihole_toml_reads_as_no_password_set(
-    ftl: ftl_api.FtlApi,
+    ftl: ftl_api.FTLApi,
     snap_data: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     raw: str | None,
@@ -398,7 +398,7 @@ def test_an_unreadable_pihole_toml_reads_as_no_password_set(
 
 def test_the_timeout_error_says_how_long_it_waited():
     # GIVEN a timeout that ran out
-    err = ftl_api.ApiTimeoutError(timeout=120.0)
+    err = ftl_api.APITimeoutError(timeout=120.0)
 
     # WHEN it is rendered for an operator
     # THEN the message names the wait, because "the API never answered"
@@ -407,7 +407,7 @@ def test_the_timeout_error_says_how_long_it_waited():
 
 
 def test_a_session_limit_is_not_a_wrong_password(
-    ftl: ftl_api.FtlApi,
+    ftl: ftl_api.FTLApi,
     snap_data: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -436,7 +436,7 @@ def test_a_session_limit_is_not_a_wrong_password(
 
 
 def test_a_password_refused_only_while_ftl_reloads_is_accepted(
-    ftl: ftl_api.FtlApi,
+    ftl: ftl_api.FTLApi,
     snap_data: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     clock: FakeClock,
@@ -472,7 +472,7 @@ def test_a_password_refused_only_while_ftl_reloads_is_accepted(
 
 
 def test_a_password_refused_for_the_whole_window_is_still_rejected(
-    ftl: ftl_api.FtlApi,
+    ftl: ftl_api.FTLApi,
     snap_data: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     clock: FakeClock,
@@ -502,7 +502,7 @@ def test_a_password_refused_for_the_whole_window_is_still_rejected(
 
 
 def test_an_accepted_password_costs_one_request_and_no_waiting(
-    ftl: ftl_api.FtlApi,
+    ftl: ftl_api.FTLApi,
     snap_data: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     clock: FakeClock,
@@ -523,7 +523,7 @@ def test_an_accepted_password_costs_one_request_and_no_waiting(
 
 
 def test_a_session_limit_does_not_burn_the_settle_window(
-    ftl: ftl_api.FtlApi,
+    ftl: ftl_api.FTLApi,
     snap_data: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     clock: FakeClock,
@@ -547,7 +547,7 @@ def test_a_session_limit_does_not_burn_the_settle_window(
 
 
 def test_an_unreachable_api_does_not_burn_the_settle_window(
-    ftl: ftl_api.FtlApi,
+    ftl: ftl_api.FTLApi,
     snap_data: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     clock: FakeClock,
@@ -567,7 +567,7 @@ def test_an_unreachable_api_does_not_burn_the_settle_window(
 
 
 def test_the_steady_state_check_also_waits_out_a_reloading_ftl(
-    ftl: ftl_api.FtlApi,
+    ftl: ftl_api.FTLApi,
     snap_data: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     clock: FakeClock,
@@ -594,14 +594,14 @@ def test_the_steady_state_check_also_waits_out_a_reloading_ftl(
     # THEN the status the operator sees is the settled one, and the
     # session the oracle finally got still answers readiness — the
     # window costs an authentication, not the shared session
-    assert facts == ApiFacts(admin_password=PasswordAccepted(), api_ready=True)
+    assert facts == APIFacts(admin_password=PasswordAccepted(), api_ready=True)
     assert fake.attempts == 2
     assert clock.sleeps == [ftl_api.PASSWORD_SETTLE_INTERVAL]
     assert fake.routes.count("GET dns/blocking") == 1
 
 
 def test_a_correct_password_on_a_daemon_that_is_not_serving_yet(
-    ftl: ftl_api.FtlApi,
+    ftl: ftl_api.FTLApi,
     snap_data: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -620,12 +620,12 @@ def test_a_correct_password_on_a_daemon_that_is_not_serving_yet(
 
     # THEN the two facts are independent: a right password does not
     # make a daemon ready, and one session established both
-    assert facts == ApiFacts(admin_password=PasswordAccepted(), api_ready=False)
+    assert facts == APIFacts(admin_password=PasswordAccepted(), api_ready=False)
     assert [request.route for request in fake.requests].count("POST auth") == 1
 
 
 def test_an_exhausted_pool_is_neither_a_rejection_nor_a_readiness_claim(
-    ftl: ftl_api.FtlApi,
+    ftl: ftl_api.FTLApi,
     snap_data: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -642,11 +642,11 @@ def test_an_exhausted_pool_is_neither_a_rejection_nor_a_readiness_claim(
 
     # THEN neither fact is invented: the password is unverified rather
     # than rejected, and readiness is unproven rather than assumed
-    assert facts == ApiFacts(admin_password=PasswordUnverified(), api_ready=False)
+    assert facts == APIFacts(admin_password=PasswordUnverified(), api_ready=False)
 
 
 def test_a_rejected_password_still_gets_a_readiness_answer(
-    ftl: ftl_api.FtlApi,
+    ftl: ftl_api.FTLApi,
     snap_data: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -668,14 +668,14 @@ def test_a_rejected_password_still_gets_a_readiness_answer(
     # THEN the oracle's verdict stands once the settle window is spent,
     # and readiness falls back to a session of its own — there was none
     # to share
-    assert facts == ApiFacts(admin_password=PasswordRejected(), api_ready=True)
+    assert facts == APIFacts(admin_password=PasswordRejected(), api_ready=True)
     offered = [request.body for request in fake.requests if request.route == "POST auth"]
     assert offered[:-1] == [{"password": PASSWORD}] * (len(offered) - 1)
     assert offered[-1] == {"password": CLI_PW}
 
 
 def test_a_shared_session_the_readiness_endpoint_refuses_is_not_a_verdict(
-    ftl: ftl_api.FtlApi,
+    ftl: ftl_api.FTLApi,
     snap_data: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -699,7 +699,7 @@ def test_a_shared_session_the_readiness_endpoint_refuses_is_not_a_verdict(
     facts = ftl.facts(PASSWORD)
 
     # THEN the refusal costs one more session rather than a wrong answer
-    assert facts == ApiFacts(admin_password=PasswordAccepted(), api_ready=True)
+    assert facts == APIFacts(admin_password=PasswordAccepted(), api_ready=True)
     assert fake.auths == 2
     assert fake.routes.count("GET dns/blocking") == 2
     assert fake.routes.count("DELETE auth") == 2
@@ -709,7 +709,7 @@ def test_a_shared_session_the_readiness_endpoint_refuses_is_not_a_verdict(
 
 
 def test_awaiting_the_api_polls_until_it_answers(
-    ftl: ftl_api.FtlApi,
+    ftl: ftl_api.FTLApi,
     snap_data: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     clock: FakeClock,
@@ -734,7 +734,7 @@ def test_awaiting_the_api_polls_until_it_answers(
 
 
 def test_awaiting_the_api_authenticates_once_across_every_poll(
-    ftl: ftl_api.FtlApi,
+    ftl: ftl_api.FTLApi,
     snap_data: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     clock: FakeClock,
@@ -771,7 +771,7 @@ def test_awaiting_the_api_authenticates_once_across_every_poll(
 
 
 def test_awaiting_the_api_gives_its_session_back_when_it_gives_up(
-    ftl: ftl_api.FtlApi,
+    ftl: ftl_api.FTLApi,
     snap_data: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -783,7 +783,7 @@ def test_awaiting_the_api_gives_its_session_back_when_it_gives_up(
     )
 
     # WHEN the gate is waited on and runs out of time
-    with pytest.raises(ftl_api.ApiTimeoutError):
+    with pytest.raises(ftl_api.APITimeoutError):
         ftl.await_ready(timeout=0.0)
 
     # THEN the one session it held was released rather than leaked: a
@@ -794,7 +794,7 @@ def test_awaiting_the_api_gives_its_session_back_when_it_gives_up(
 
 
 def test_awaiting_the_api_re_authenticates_when_its_session_is_refused(
-    ftl: ftl_api.FtlApi,
+    ftl: ftl_api.FTLApi,
     snap_data: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     clock: FakeClock,
@@ -935,7 +935,7 @@ class RestartingApi:
 
 
 def test_apply_config_authenticates_with_the_admin_password(
-    ftl: ftl_api.FtlApi,
+    ftl: ftl_api.FTLApi,
     snap_data: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -953,7 +953,7 @@ def test_apply_config_authenticates_with_the_admin_password(
 
 
 def test_apply_config_wraps_an_unreachable_auth(
-    ftl: ftl_api.FtlApi,
+    ftl: ftl_api.FTLApi,
     snap_data: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -963,12 +963,12 @@ def test_apply_config_wraps_an_unreachable_auth(
 
     # WHEN the config is applied
     # THEN the wrap says which step failed
-    with pytest.raises(ftl_api.ApiUnavailableError, match="could not authenticate"):
+    with pytest.raises(ftl_api.APIUnavailableError, match="could not authenticate"):
         ftl.apply_config(PASSWORD, {"dns.blocking.active": True})
 
 
 def test_apply_config_reports_a_failed_auth_status(
-    ftl: ftl_api.FtlApi,
+    ftl: ftl_api.FTLApi,
     snap_data: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -979,13 +979,13 @@ def test_apply_config_reports_a_failed_auth_status(
     # WHEN the config is applied
     # THEN the status reaches the message, and with no session to
     # drop there is no logout request either
-    with pytest.raises(ftl_api.ApiUnavailableError, match="HTTP 503"):
+    with pytest.raises(ftl_api.APIUnavailableError, match="HTTP 503"):
         ftl.apply_config(PASSWORD, {"dns.blocking.active": True})
     assert [request.route for request in fake.requests] == ["POST auth"]
 
 
 def test_apply_config_wraps_an_unreachable_patch(
-    ftl: ftl_api.FtlApi,
+    ftl: ftl_api.FTLApi,
     snap_data: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -995,12 +995,12 @@ def test_apply_config_wraps_an_unreachable_patch(
 
     # WHEN the config is applied
     # THEN the wrap names the PATCH as the step that failed
-    with pytest.raises(ftl_api.ApiUnavailableError, match="PATCH /api/config could not"):
+    with pytest.raises(ftl_api.APIUnavailableError, match="PATCH /api/config could not"):
         ftl.apply_config(PASSWORD, {"dns.blocking.active": True})
 
 
 def test_apply_config_reports_an_unexpected_patch_status(
-    ftl: ftl_api.FtlApi,
+    ftl: ftl_api.FTLApi,
     snap_data: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -1010,30 +1010,30 @@ def test_apply_config_reports_an_unexpected_patch_status(
 
     # WHEN the config is applied
     # THEN it is reported as unexpected rather than parsed as an answer
-    with pytest.raises(ftl_api.ApiUnavailableError, match="unexpected HTTP 500"):
+    with pytest.raises(ftl_api.APIUnavailableError, match="unexpected HTTP 500"):
         ftl.apply_config(PASSWORD, {"dns.blocking.active": True})
 
 
 def test_a_non_string_hint_falls_back_to_a_generic_message(
-    ftl: ftl_api.FtlApi,
+    ftl: ftl_api.FTLApi,
     snap_data: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
     # GIVEN a 400 whose hint is not a string — FTL's own shape is not
     # contractually frozen, so the client must not assume
     write_cli_pw(snap_data, CLI_PW)
-    api(monkeypatch, {**AUTH_OK, "PATCH config": http_error(400, {"hint": 123})})
+    api(monkeypatch, {**AUTH_OK, "PATCH config": http_error(400, {"error": {"hint": 123}})})
 
     # WHEN the config is applied
     # THEN the fallback text stands in for the missing hint
-    with pytest.raises(ftl_api.ApiConfigError) as exc_info:
+    with pytest.raises(ftl_api.APIConfigError) as exc_info:
         ftl.apply_config(PASSWORD, {"dns.blocking.active": True})
     assert exc_info.value.hint == "FTL rejected the config (HTTP 400)"
 
 
 def test_the_config_error_renders_the_hint_verbatim():
     # GIVEN a config error carrying FTL's hint
-    err = ftl_api.ApiConfigError(hint="dhcp.start is not a valid address")
+    err = ftl_api.APIConfigError(hint="dhcp.start is not a valid address")
 
     # WHEN it is rendered, as the BlockedStatus builder does
     # THEN the hint is the whole message — it was written for a human
@@ -1043,9 +1043,9 @@ def test_the_config_error_renders_the_hint_verbatim():
 def test_api_exceptions_survive_the_ops_event_boundary():
     # GIVEN every exception this module can raise across a handler
     errors = [
-        ftl_api.ApiUnavailableError(reason="unreachable"),
-        ftl_api.ApiTimeoutError(timeout=120.0),
-        ftl_api.ApiConfigError(hint="a hint"),
+        ftl_api.APIUnavailableError(reason="unreachable"),
+        ftl_api.APITimeoutError(timeout=120.0),
+        ftl_api.APIConfigError(hint="a hint"),
     ]
 
     # WHEN ops' `_event_context` assigns `__traceback__` on the way out
@@ -1057,7 +1057,7 @@ def test_api_exceptions_survive_the_ops_event_boundary():
 
 
 def test_keys_sharing_a_prefix_share_a_table_in_the_body(
-    ftl: ftl_api.FtlApi,
+    ftl: ftl_api.FTLApi,
     snap_data: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -1083,22 +1083,58 @@ def test_classify_patch_accepts_a_200():
     assert ftl_api.classify_patch(200, {}) == ftl_api.PatchAccepted()
 
 
-def test_classify_patch_reads_a_string_hint():
-    # GIVEN a 400 carrying FTL's hint
+def test_classify_patch_reads_the_nested_hint():
+    """FTL nests the hint under ``error`` — the real shape.
+
+    Verified live 2026-11-27: a relative cert path produced
+    ``{"error": {"key": "bad_request", "message": "Invalid
+    configuration", "hint": "webserver.tls.cert (...) must be an
+    absolute path"}}``.
+    """
+    # GIVEN a 400 in FTL's real nested shape
+    payload: dict[str, object] = {
+        "error": {
+            "key": "bad_request",
+            "message": "Invalid configuration",
+            "hint": 'webserver.tls.cert ("etc/pihole/tls-charm.pem") must be an absolute path',
+        }
+    }
     # WHEN it is classified
+    result = ftl_api.classify_patch(400, payload)
     # THEN the hint travels verbatim
+    assert result == ftl_api.PatchRejected(
+        hint='webserver.tls.cert ("etc/pihole/tls-charm.pem") must be an absolute path'
+    )
+
+
+def test_classify_patch_reads_a_top_level_hint_as_fallback():
+    # GIVEN a 400 with a top-level hint (robustness fallback)
+    # WHEN it is classified
+    # THEN the hint still travels
     assert ftl_api.classify_patch(400, {"hint": "dns.listeningMode: invalid"}) == (
         ftl_api.PatchRejected(hint="dns.listeningMode: invalid")
     )
 
 
 def test_classify_patch_falls_back_for_a_non_string_hint():
-    # GIVEN a 400 whose hint is not a string
+    # GIVEN a 400 whose nested hint is not a string
     # WHEN it is classified
     # THEN the generic message stands in
-    assert ftl_api.classify_patch(400, {"hint": 123}) == ftl_api.PatchRejected(
+    assert ftl_api.classify_patch(400, {"error": {"hint": 123}}) == ftl_api.PatchRejected(
         hint="FTL rejected the config (HTTP 400)"
     )
+
+
+def test_classify_patch_falls_back_to_error_message():
+    """A 400 with error.message but no hint uses the message."""
+    # GIVEN a 400 whose nested error has a message but no hint
+    payload: dict[str, object] = {
+        "error": {"key": "bad_request", "message": "Invalid configuration"}
+    }
+    # WHEN it is classified
+    result = ftl_api.classify_patch(400, payload)
+    # THEN the message stands in for the hint
+    assert result == ftl_api.PatchRejected(hint="Invalid configuration")
 
 
 def test_classify_patch_reports_an_unexpected_status():
@@ -1121,14 +1157,14 @@ def test_classify_cli_session_keeps_the_sid():
     # GIVEN a 200 that issued a session
     # WHEN it is classified
     # THEN the session carries the sid
-    assert ftl_api.classify_cli_session(200, SID) == ftl_api.ApiSession(sid=SID)
+    assert ftl_api.classify_cli_session(200, SID) == ftl_api.APISession(sid=SID)
 
 
 def test_classify_cli_session_keeps_no_sid_on_a_refusal():
     # GIVEN a 401 that issued no session
     # WHEN it is classified
     # THEN the session is anonymous rather than invented
-    assert ftl_api.classify_cli_session(401, None) == ftl_api.ApiSession(sid=None)
+    assert ftl_api.classify_cli_session(401, None) == ftl_api.APISession(sid=None)
 
 
 def test_session_id_reads_a_string_sid():
