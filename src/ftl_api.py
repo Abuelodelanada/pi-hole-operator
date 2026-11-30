@@ -21,7 +21,7 @@ from pihole_state import (
     PWHASH_KEY,
     SNAP_DATA,
     AdminPasswordState,
-    ApiFacts,
+    APIFacts,
     PasswordAccepted,
     PasswordRejected,
     PasswordUnset,
@@ -82,7 +82,7 @@ def _nested(mapping: Mapping[str, object]) -> dict[str, object]:
 
 @final
 @dataclass
-class ApiUnavailableError(Exception):
+class APIUnavailableError(Exception):
     """The FTL HTTP API could not be reached at all."""
 
     reason: str
@@ -94,7 +94,7 @@ class ApiUnavailableError(Exception):
 
 @final
 @dataclass
-class ApiTimeoutError(Exception):
+class APITimeoutError(Exception):
     """The HTTP API never answered within the wait window.
 
     Converted to `PiholeError` by the workload layer. See ADR-0009 §4.
@@ -109,7 +109,7 @@ class ApiTimeoutError(Exception):
 
 @final
 @dataclass
-class ApiConfigError(Exception):
+class APIConfigError(Exception):
     """FTL reported a 400 on PATCH /api/config.
 
     The `hint` field carries FTL's message verbatim. See ADR-0004 §5.4.
@@ -124,7 +124,7 @@ class ApiConfigError(Exception):
 
 @final
 @dataclass(frozen=True)
-class ApiSession:
+class APISession:
     """A session to present on the requests that follow.
 
     `sid` is None when no credential was offered or it was refused.
@@ -144,7 +144,7 @@ class NoSession:
     reason: str
 
 
-type SessionOutcome = ApiSession | NoSession
+type SessionOutcome = APISession | NoSession
 
 
 @final
@@ -241,8 +241,24 @@ type PatchOutcome = PatchAccepted | PatchRejected | PatchUnexpected
 
 
 def classify_patch(status: int, payload: Mapping[str, object]) -> PatchOutcome:
-    """Read what PATCH /api/config said about the write."""
+    """Read what PATCH /api/config said about the write.
+
+    FTL nests the hint under ``error`` (the same shape as the 403 in
+    snap-constraints §7.2.8): ``{"error": {"key", "message", "hint"}}``.
+    The top-level fallback is for robustness against future shape
+    changes.
+    """
     if status == 400:
+        error = payload.get("error")
+        if isinstance(error, dict):
+            error_map = cast("Mapping[str, object]", error)
+            hint = error_map.get("hint")
+            if isinstance(hint, str):
+                return PatchRejected(hint=hint)
+            message = error_map.get("message")
+            if isinstance(message, str):
+                return PatchRejected(hint=message)
+        # Top-level fallback.
         hint = payload.get("hint")
         return PatchRejected(
             hint=str(hint) if isinstance(hint, str) else "FTL rejected the config (HTTP 400)"
@@ -256,7 +272,7 @@ def classify_cli_session(status: int, sid: str | None) -> SessionOutcome:
     """Read what POST /api/auth said about the CLI password."""
     if status == HTTP_TOO_MANY_REQUESTS:
         return NoSession(reason="FTL has no free API session slots (HTTP 429)")
-    return ApiSession(sid=sid)
+    return APISession(sid=sid)
 
 
 def session_id(payload: Mapping[str, object]) -> str | None:
@@ -269,7 +285,7 @@ def session_id(payload: Mapping[str, object]) -> str | None:
 
 
 @final
-class FtlApi:
+class FTLApi:
     """Talk to FTL's HTTP API. Owns sessions, nothing else."""
 
     def __init__(
@@ -293,7 +309,7 @@ class FtlApi:
             case NoSession(reason=reason):
                 logger.debug("The Pi-hole API is not answering yet: %s", reason)
                 return False
-            case ApiSession() as session:
+            case APISession() as session:
                 try:
                     probe = self._probe_blocking(session)
                 finally:
@@ -312,7 +328,7 @@ class FtlApi:
         self._logout(sid)
         return state
 
-    def facts(self, password: str) -> ApiFacts:
+    def facts(self, password: str) -> APIFacts:
         """Establish both API facts from a single session.
 
         The oracle settles here too, not only after a write. See
@@ -320,33 +336,33 @@ class FtlApi:
         """
         state, sid = self._classify_password_settled(password)
         if sid is None:
-            return ApiFacts(admin_password=state, api_ready=self.ready())
+            return APIFacts(admin_password=state, api_ready=self.ready())
         try:
-            probe = self._probe_blocking(ApiSession(sid=sid))
+            probe = self._probe_blocking(APISession(sid=sid))
         finally:
             self._logout(sid)
         match probe:
             case BlockingAnswered():
-                return ApiFacts(admin_password=state, api_ready=True)
+                return APIFacts(admin_password=state, api_ready=True)
             case BlockingSilent():
-                return ApiFacts(admin_password=state, api_ready=False)
+                return APIFacts(admin_password=state, api_ready=False)
             case SessionRefused():
                 logger.debug("The readiness endpoint refused the oracle's session.")
-                return ApiFacts(admin_password=state, api_ready=self.ready())
+                return APIFacts(admin_password=state, api_ready=self.ready())
             case _ as unreachable:
                 assert_never(unreachable)
 
     def await_ready(self, timeout: float) -> None:
-        """Block until the HTTP API answers, or raise `ApiTimeoutError`.
+        """Block until the HTTP API answers, or raise `APITimeoutError`.
 
         Authenticates once and reuses the session across polls. See
         ADR-0007 §4.3.
 
         Raises:
-            ApiTimeoutError: The API never answered.
+            APITimeoutError: The API never answered.
         """
         deadline = self._monotonic() + timeout
-        session: ApiSession | None = None
+        session: APISession | None = None
         try:
             while True:
                 if session is None:
@@ -365,7 +381,7 @@ class FtlApi:
                         case _ as unreachable:
                             assert_never(unreachable)
                 if self._monotonic() >= deadline:
-                    raise ApiTimeoutError(timeout=timeout)
+                    raise APITimeoutError(timeout=timeout)
                 self._sleep(API_POLL_INTERVAL)
         finally:
             if session is not None:
@@ -378,19 +394,19 @@ class FtlApi:
         §7.2.8).
 
         Raises:
-            ApiConfigError: FTL returned 400 with a hint.
-            ApiUnavailableError: The API could not be reached, or
+            APIConfigError: FTL returned 400 with a hint.
+            APIUnavailableError: The API could not be reached, or
                 returned an unexpected status.
         """
         try:
             status, sid = self._authenticate(password)
-        except ApiUnavailableError as err:
-            raise ApiUnavailableError(
+        except APIUnavailableError as err:
+            raise APIUnavailableError(
                 reason=f"could not authenticate for config PATCH: {err}"
             ) from err
         if status != HTTP_OK:
             self._logout(sid)
-            raise ApiUnavailableError(
+            raise APIUnavailableError(
                 reason=f"authentication for config PATCH returned HTTP {status}"
             )
         try:
@@ -402,23 +418,23 @@ class FtlApi:
         """Issue PATCH /api/config and interpret the response.
 
         Raises:
-            ApiConfigError: FTL returned 400 with a hint.
-            ApiUnavailableError: The API could not be reached, or
+            APIConfigError: FTL returned 400 with a hint.
+            APIUnavailableError: The API could not be reached, or
                 returned an unexpected status.
         """
         try:
             status, payload = self._api_request(
                 "PATCH", "config", body={"config": _nested(mapping)}, sid=sid
             )
-        except ApiUnavailableError as err:
-            raise ApiUnavailableError(
+        except APIUnavailableError as err:
+            raise APIUnavailableError(
                 reason=f"PATCH /api/config could not be reached: {err}"
             ) from err
         match classify_patch(status, payload):
             case PatchRejected(hint=hint):
-                raise ApiConfigError(hint=hint)
+                raise APIConfigError(hint=hint)
             case PatchUnexpected(status=unexpected):
-                raise ApiUnavailableError(
+                raise APIUnavailableError(
                     reason=f"PATCH /api/config returned unexpected HTTP {unexpected}"
                 )
             case PatchAccepted():
@@ -433,19 +449,19 @@ class FtlApi:
         """
         password = self._read_cli_pw()
         if password is None:
-            return ApiSession()
+            return APISession()
         try:
             status, sid = self._authenticate(password)
-        except ApiUnavailableError as err:
+        except APIUnavailableError as err:
             return NoSession(reason=str(err))
         if status != HTTP_OK and status != HTTP_TOO_MANY_REQUESTS:
             logger.debug("/api/auth refused the CLI password (HTTP %s).", status)
         return classify_cli_session(status, sid)
 
-    def _try_open_cli_session(self) -> ApiSession | None:
+    def _try_open_cli_session(self) -> APISession | None:
         """Open a CLI session, or None to leave the caller waiting."""
         match self._open_cli_session():
-            case ApiSession() as session:
+            case APISession() as session:
                 return session
             case NoSession(reason=reason):
                 logger.debug("The Pi-hole API is not answering yet: %s", reason)
@@ -459,7 +475,7 @@ class FtlApi:
             return PasswordUnset(), None
         try:
             status, sid = self._authenticate(password)
-        except ApiUnavailableError as err:
+        except APIUnavailableError as err:
             logger.debug("Could not consult the /api/auth oracle: %s", err)
             return PasswordUnverified(), None
         if status != HTTP_OK:
@@ -483,11 +499,11 @@ class FtlApi:
             logger.debug("The /api/auth oracle refused; giving FTL time to reload its hash.")
             self._sleep(PASSWORD_SETTLE_INTERVAL)
 
-    def _probe_blocking(self, session: ApiSession) -> BlockingProbe:
+    def _probe_blocking(self, session: APISession) -> BlockingProbe:
         """Ask the readiness endpoint, presenting the session held."""
         try:
             status, payload = self._api_request("GET", "dns/blocking", sid=session.sid)
-        except ApiUnavailableError as err:
+        except APIUnavailableError as err:
             logger.debug("The Pi-hole API is not answering yet: %s", err)
             return BlockingSilent()
         return classify_blocking(status, payload)
@@ -524,7 +540,7 @@ class FtlApi:
             return
         try:
             self._api_request("DELETE", "auth", sid=sid)
-        except ApiUnavailableError as err:
+        except APIUnavailableError as err:
             logger.debug("Could not delete the API session: %s", err)
 
     def _api_request(
@@ -538,7 +554,7 @@ class FtlApi:
         """Make one request, returning the status and the payload.
 
         Raises:
-            ApiUnavailableError: The API could not be reached.
+            APIUnavailableError: The API could not be reached.
         """
         url = f"{API_ORIGIN}/api/{path}"
         data = None if body is None else json.dumps(body).encode("utf-8")
@@ -555,7 +571,7 @@ class FtlApi:
         except (OSError, http.client.HTTPException) as err:
             # `as err` keeps the parentheses so flaplint can parse
             # this module (ruff format would otherwise drop them).
-            raise ApiUnavailableError(reason=f"{method} {url}: {err}") from err
+            raise APIUnavailableError(reason=f"{method} {url}: {err}") from err
 
 
 def _decode(raw: bytes) -> Mapping[str, object]:

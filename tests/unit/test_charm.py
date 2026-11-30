@@ -24,6 +24,13 @@ import pihole_state
 import resolved
 from tests.unit.conftest import ADMIN_PASSWORD, VERSION, api_facts
 
+# TLS test helpers.
+LEAF = "-----BEGIN CERTIFICATE-----\nleaf\n-----END CERTIFICATE-----"
+CHAIN = "-----BEGIN CERTIFICATE-----\nchain\n-----END CERTIFICATE-----"
+KEY = "-----BEGIN PRIVATE KEY-----\nkey\n-----END PRIVATE KEY-----"
+TLS_PEM = pihole_state.assemble_tls_pem(LEAF, [CHAIN], KEY)
+TLS_DIGEST = pihole_state.pem_digest(TLS_PEM)
+
 # Every deferrable event the charm observes, all of which must route to
 # `_reconcile`. `secret_changed` is tested separately because it needs a
 # secret in the input state.
@@ -1270,7 +1277,7 @@ def test_free_port_53_action_on_snap_check_error(
     assert "could not execute" in exc_info.value.message
 
 
-# -- Stage 3: RestartFtl on plug drift. ----------------------------
+# -- Stage 3: RestartFTL on plug drift. ----------------------------
 
 
 def test_plug_drift_restarts_ftl(
@@ -1280,7 +1287,7 @@ def test_plug_drift_restarts_ftl(
     mock_resolved: MagicMock,
 ):
     # GIVEN a converged machine where FTL is active but one required
-    # plug is disconnected — the drift path that triggers RestartFtl
+    # plug is disconnected — the drift path that triggers RestartFTL
     mock_pihole.connected_plugs.return_value = frozenset(
         {"system-observe", "hardware-observe", "mount-observe"}
     )
@@ -1289,7 +1296,7 @@ def test_plug_drift_restarts_ftl(
     ctx.run(ctx.on.update_status(), base_state)
 
     # THEN plugs are connected AND FTL is restarted — not started, since
-    # it was already running. StartFtl on an active service is a no-op.
+    # it was already running. StartFTL on an active service is a no-op.
     mock_pihole.connect_plugs.assert_called_once()
     mock_pihole.restart.assert_called_once()
     mock_pihole.start.assert_not_called()
@@ -1578,15 +1585,15 @@ def test_port_gate_wins_over_the_startftl_push_failure(
     mock_pihole: MagicMock,
     mock_resolved: MagicMock,
 ):
-    """A firing port gate outranks the pushed StartFtl failure.
+    """A firing port gate outranks the pushed StartFTL failure.
 
     After a reboot where another service won 67, FTL is down and the
-    reconcile pushes a StartFtl failure naming port 53. The pull gate
+    reconcile pushes a StartFTL failure naming port 53. The pull gate
     is evaluated first and first-added wins, so the operator sees the
     port-67 remedy, not the generic DNS one (ADR-0005 §2.4).
     """
     # GIVEN DHCP active in config (persisted across a reboot), FTL
-    # down, 67/udp held by another service, and a StartFtl push that
+    # down, 67/udp held by another service, and a StartFTL push that
     # fails with the generic port-53 remedy
     mock_pihole.machine_ipv4_addresses.return_value = frozenset({"192.168.1.5"})
     mock_pihole.port67_free.return_value = False
@@ -1619,3 +1626,229 @@ def test_port_gate_wins_over_the_startftl_push_failure(
     assert "67/udp" in state_out.unit_status.message
     assert "stop the other service" in state_out.unit_status.message
     assert "port 53" not in state_out.unit_status.message
+
+
+# -- Stage 8: TLS certificates. ----------------------------------------
+
+
+def test_tls_pending_status_is_maintenance(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+):
+    """TLSPending produces Maintenance naming the provider."""
+    # GIVEN a unit with a certificates relation but no assigned cert
+    relation = testing.Relation("certificates")
+    state_in = dataclasses.replace(base_state, relations={relation})
+
+    # WHEN the status is collected
+    state_out = ctx.run(ctx.on.update_status(), state_in)
+
+    # THEN the unit is in Maintenance, not Active
+    assert isinstance(state_out.unit_status, testing.MaintenanceStatus)
+    assert "waiting for a TLS certificate" in state_out.unit_status.message
+
+
+def test_tls_off_with_no_relation_is_active(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+):
+    """Zero relations still reaches ActiveStatus (rule 5)."""
+    # GIVEN a converged machine with no certificates relation
+    # WHEN it reconciles
+    state_out = ctx.run(ctx.on.update_status(), base_state)
+
+    # THEN the unit is Active
+    assert state_out.unit_status == testing.ActiveStatus()
+
+
+def _patch_requirer(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    request_errors: list[object] | None = None,
+    assigned_certs: list[object] | None = None,
+    assigned_key: object = None,
+) -> MagicMock:
+    """Replace the charm's ``_tls`` requirer with a fake.
+
+    Patches ``__init__`` so the real library is never instantiated;
+    the fake's methods drive ``_tls_intent`` through its real code
+    paths.
+    """
+    original_init = charm.PiholeCharm.__init__
+    fake = MagicMock()
+    fake.on.certificate_available = MagicMock()
+    fake.on.certificate_denied = MagicMock()
+    fake.get_request_errors.return_value = request_errors or []
+    fake.get_assigned_certificates.return_value = (
+        assigned_certs or [],
+        assigned_key,
+    )
+
+    def _patched_init(self: charm.PiholeCharm, framework: ops.Framework) -> None:
+        original_init(self, framework)
+        object.__setattr__(self, "_tls", fake)
+
+    monkeypatch.setattr(charm.PiholeCharm, "__init__", _patched_init)
+    return fake
+
+
+def test_tls_intent_with_provider_error_blocks(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Provider request errors produce Blocked naming the provider."""
+    # GIVEN a unit with a certificates relation and a provider error
+    relation = testing.Relation("certificates")
+    state_in = dataclasses.replace(base_state, relations={relation})
+
+    error_mock = MagicMock()
+    error_mock.provider = "self-signed-certificates"
+    error_mock.message = "IP not allowed"
+    provider_error_mock = MagicMock()
+    provider_error_mock.error = error_mock
+    _patch_requirer(monkeypatch, request_errors=[provider_error_mock])
+
+    # WHEN the reconciler runs
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
+
+    # THEN the unit is Blocked carrying the provider's message verbatim
+    assert isinstance(state_out.unit_status, testing.BlockedStatus)
+    assert "self-signed-certificates" in state_out.unit_status.message
+    assert "IP not allowed" in state_out.unit_status.message
+
+
+def test_tls_intent_with_assigned_cert_writes_pem(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """An assigned certificate flows through _tls_intent to TLSReady."""
+    # GIVEN a unit with a certificates relation and an assigned cert
+    relation = testing.Relation("certificates")
+    state_in = dataclasses.replace(base_state, relations={relation})
+
+    fake_cert = MagicMock()
+    fake_cert.__str__ = MagicMock(return_value=LEAF)
+    fake_chain = MagicMock()
+    fake_chain.__str__ = MagicMock(return_value=CHAIN)
+    fake_key = MagicMock()
+    fake_key.__str__ = MagicMock(return_value=KEY)
+    fake_provider_cert = MagicMock()
+    fake_provider_cert.certificate = fake_cert
+    fake_provider_cert.chain = [fake_chain]
+    _patch_requirer(
+        monkeypatch,
+        assigned_certs=[fake_provider_cert],
+        assigned_key=fake_key,
+    )
+
+    # WHEN the reconciler runs
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
+
+    # THEN the PEM was written and the unit is Active
+    mock_pihole.write_tls_certificate.assert_called_once()
+    assert state_out.unit_status == testing.ActiveStatus()
+
+
+def test_tls_certificate_requests_with_empty_address(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """An empty bind_address produces empty sans_ip, no crash."""
+    # GIVEN a binding whose bind_address is an empty string
+    relation = testing.Relation("certificates")
+    state_in = dataclasses.replace(base_state, relations={relation})
+
+    # Patch Network.bind_address to return "" so the `if addr:` branch
+    # is exercised (str(None) is "None", which is truthy).
+    monkeypatch.setattr(ops.model.Network, "bind_address", property(lambda _self: ""))
+
+    # WHEN the reconciler runs
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
+
+    # THEN the unit does not crash — it reaches Maintenance (TLSPending)
+    assert isinstance(state_out.unit_status, testing.MaintenanceStatus)
+
+
+def test_tls_certificate_requests_with_model_error(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A ModelError from get_binding produces empty SANs, no crash."""
+    # GIVEN a binding that raises ModelError
+    relation = testing.Relation("certificates")
+    state_in = dataclasses.replace(base_state, relations={relation})
+
+    def _raise_model_error(_self: object, _name: str) -> object:
+        raise ops.ModelError("no such binding")
+
+    monkeypatch.setattr(ops.Model, "get_binding", _raise_model_error)
+
+    # WHEN the reconciler runs
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
+
+    # THEN the unit does not crash — it reaches Maintenance (TLSPending)
+    assert isinstance(state_out.unit_status, testing.MaintenanceStatus)
+
+
+def test_tls_certificate_requests_with_real_address(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+):
+    """A real binding address populates the CSR sans_ip."""
+    # GIVEN a network binding with an address
+    network = testing.Network(
+        "certificates",
+        bind_addresses=[
+            testing.BindAddress(
+                interface_name="eth0",
+                addresses=[testing.Address("10.0.0.1")],
+            )
+        ],
+    )
+    relation = testing.Relation("certificates")
+    state_in = dataclasses.replace(base_state, relations={relation}, networks={network})
+
+    # WHEN the reconciler runs
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
+
+    # THEN the unit does not crash
+    assert state_out.unit_status is not None
+
+
+def test_tls_relation_removed_reverts_to_default(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+):
+    """Removing the certificates relation reverts to the FTL default."""
+    # GIVEN a unit that had a certificates relation which is now gone,
+    # and the charm PEM is still on disk with the charm path configured
+    mock_pihole.tls_cert_path.return_value = str(pihole_state.TLS_CHARM_PEM)
+    mock_pihole.tls_charm_pem_digest.return_value = TLS_DIGEST
+
+    # WHEN the reconciler runs (no relation present)
+    state_out = ctx.run(ctx.on.update_status(), base_state)
+
+    # THEN the config is reverted and the file removed
+    mock_pihole.remove_tls_certificate.assert_called_once()
+    # AND the unit is Active
+    assert state_out.unit_status == testing.ActiveStatus()

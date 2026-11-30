@@ -137,6 +137,8 @@ run verbatim anywhere.
 is the floor, not the finish line — reread the non-negotiables above, because none
 of those four gates can see rules 1, 2, 4, 5, 6, 7 or 8. Run `flaplint` as well
 when the change touches a databag write, a file write, or a hash.
+Coverage is the same shape: the gate is `fail_under = 90`, the working standard
+is 100% — a drop is explained in the report, never silently passed.
 
 `uv.lock` is committed. Dependencies go in `pyproject.toml`, never in
 `charmcraft.yaml`'s `charm-libs` — that key is only for Charmhub-hosted

@@ -77,33 +77,26 @@ Ordered by estimated value — user impact against implementation risk.
    shippable and the decision is to defer, taking host metrics via the
    subordinate's `node-exporter` meanwhile. The record and the re-open trigger
    (someone restating the need) live in ADR-0008 §2.2. (ADR-0008)
-3. **`tls-certificates` for the admin UI** — `tls_certificates_interface.v4` is the
-   recommended library and FTL reads `webserver.tls.cert`. **No longer blocked:**
-   the snap's launcher self-signs `tls.pem` on first boot and serves 443
-   (snap-constraints §5.1), so the charm advertises it. What remains is replacing
-   that self-signed certificate with an issued one, which an operator's browser
-   would accept without a warning. The snap's own docs recommend a reverse proxy
-   instead, which may still be the better answer. (ADR-0001, ADR-0006 §2.8)
-4. **Upstream resolver relation** — would let Pi-hole learn a recursive resolver's
+3. **Upstream resolver relation** — would let Pi-hole learn a recursive resolver's
    address instead of the operator copying it by hand. **Blocked on two things that
    do not exist** (checked 2026-08-08): there is no `unbound` charm on Charmhub, and
    `charm-relation-interfaces` has no resolver-discovery interface — `dns_record` is
    for *creating* DNS records, a different concern. Trigger: a recursive-resolver
    charm exists **and** an interface is standardised. Decide relation-versus-config
    precedence explicitly at that point. (ADR-0006 §2.4)
-5. **Prometheus alert rules** — follows metrics; inert without them. (ADR-0008)
-6. **A logs-driven Grafana dashboard** — feasible without metrics, but most
+4. **Prometheus alert rules** — follows metrics; inert without them. (ADR-0008)
+5. **A logs-driven Grafana dashboard** — feasible without metrics, but most
    Pi-hole dashboards people expect are metric-based, so the value is limited.
    (ADR-0008)
-7. **Peer relation** — needed only if units must agree on something: a
+6. **Peer relation** — needed only if units must agree on something: a
    leader-elected password, or a coordinated gravity refresh. Note `leader_elected`
    is already in the reconciler's event list, so the wiring cost is small.
-8. **TOTP / 2FA** (`webserver.api.totp_secret`) — unreachable via `snap set` and
+7. **TOTP / 2FA** (`webserver.api.totp_secret`) — unreachable via `snap set` and
    **write-only**, so it can never be reconciled. Would have to be an action.
    (ADR-0007)
-9. **Password rotation on a schedule** via `secret_rotate` — non-deferrable, so it
+8. **Password rotation on a schedule** via `secret_rotate` — non-deferrable, so it
    needs its own handler. (ADR-0007)
-10. **`app_pwhash`** for non-2FA-aware API clients. No demand yet. (ADR-0007)
+9. **`app_pwhash`** for non-2FA-aware API clients. No demand yet. (ADR-0007)
 
 ## Accepted debt — reviewed, tracked, not blocking
 
@@ -145,6 +138,22 @@ worth doing:
   retained `network-control`/`firewall-control` capability matters.
 
 ## Deferred from ADRs
+
+- **`tls-dns-names` — DNS SANs for the certificate (the domain case).** The CSR
+  carries the unit's IP and `pi.hole` only; an operator reaching the UI by DNS
+  name needs the name in the SANs, and no other charm owns that name — rule 4's
+  residue, to be justified against ADR-0006 §2.1 when it lands. Deferred by
+  operator decision 2026-11-27. **Trigger:** an operator reaches the UI by DNS
+  name. (ADR-0011 §5)
+
+- **HTTP→HTTPS redirect** (`webserver.port = "80r,443s"`). Breaks the charm's own
+  API client on `127.0.0.1:80` unless it moves to HTTPS with the relation's CA
+  trusted. **Trigger:** a security requirement for redirect-only serving.
+  (ADR-0011 §5)
+
+- **Multi-space SANs.** The CSR carries the `certificates` binding's address; a
+  unit reachable on several spaces may need more SANs. **Trigger:** a real
+  multi-space deployment. (ADR-0011 §5)
 
 - **`extra-bindings: dns` and `dns.interface`.** ADR-0006 §2.2 rejects
   `listen-interface`/`bind-address` as config options in favour of a Juju space,

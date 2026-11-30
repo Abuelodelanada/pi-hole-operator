@@ -1,12 +1,13 @@
 """Every effect this charm has on the machine, and every read-back.
 
-See ADR-0003 §2.7, ADR-0005 §2.9, and ADR-0009 §4.
+See ADR-0003 §2.7, ADR-0005 §2.9, ADR-0009 §4, and ADR-0011 §4.4.
 """
 
 import contextlib
 import logging
 import platform
 import socket
+import ssl
 import subprocess
 import time
 import tomllib
@@ -19,7 +20,7 @@ import tenacity
 from charmlibs import snap, systemd
 
 import resolved
-from ftl_api import ApiConfigError, ApiTimeoutError, ApiUnavailableError, FtlApi
+from ftl_api import APIConfigError, APITimeoutError, APIUnavailableError, FTLApi
 from pihole_state import (
     GRAVITY_TIMER_DROP_IN,
     GRAVITY_TIMER_UNIT,
@@ -27,8 +28,11 @@ from pihole_state import (
     PWHASH_KEY,
     SNAP_DATA,
     SNAP_NAME,
+    TLS_CERT_KEY,
+    TLS_CHARM_PEM,
+    TLS_VERIFY_TIMEOUT,
     AdminPasswordState,
-    ApiFacts,
+    APIFacts,
     DhcpPool,
     ServiceStatus,
     SnapCheckConfigError,
@@ -36,6 +40,7 @@ from pihole_state import (
     SnapCheckResult,
     SnapCheckRuntimeError,
     config_value,
+    pem_digest,
     revision_for,
 )
 
@@ -332,6 +337,29 @@ def dhcp_bind_held(returncode: int, output: str) -> bool:
     return False
 
 
+def extract_certificate_pem(pem: str) -> str:
+    """Return the first ``CERTIFICATE`` block from a combined PEM.
+
+    FTL's combined PEM carries leaf + chain + key; the leaf is the
+    first certificate block. See snap-constraints §5.3.
+
+    Raises:
+        ValueError: The PEM carries no ``CERTIFICATE`` block.
+    """
+    lines: list[str] = []
+    in_block = False
+    for line in pem.splitlines():
+        if line.startswith("-----BEGIN CERTIFICATE-----"):
+            in_block = True
+            lines = [line]
+        elif line.startswith("-----END CERTIFICATE-----"):
+            lines.append(line)
+            return "\n".join(lines) + "\n"
+        elif in_block:
+            lines.append(line)
+    raise ValueError("no CERTIFICATE block found in the PEM")
+
+
 def config_mismatch(key: str, expected: object, actual: object) -> ConfigMismatch | None:
     """Describe a read-back that does not prove ``expected`` landed."""
     if actual is None:
@@ -405,10 +433,11 @@ class Pihole:
         gravity_timer_drop_in: Path = GRAVITY_TIMER_DROP_IN,
         retry_wait: tenacity.wait.WaitBaseT = INSTALL_WAIT,
         machine: Callable[[], str] = platform.machine,
-        api: FtlApi | None = None,
+        api: FTLApi | None = None,
         probe_udp_port: Callable[[int], bool] = _bind_probe,
         monotonic: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
+        tls_handshake: Callable[..., str] = ssl.get_server_certificate,
     ) -> None:
         self._cache_factory = cache_factory
         self._run = run
@@ -417,12 +446,13 @@ class Pihole:
         self._gravity_timer_drop_in = gravity_timer_drop_in
         self._retry_wait = retry_wait
         self._machine = machine
-        self._api = api or FtlApi(snap_data=snap_data)
+        self._api = api or FTLApi(snap_data=snap_data)
         self._probe_udp_port = probe_udp_port
         # Injected together: every bounded wait is a deadline plus a
         # sleep, and faking one without the other measures wall time.
         self._monotonic = monotonic
         self._sleep = sleep
+        self._tls_handshake = tls_handshake
 
     def installed_revision(self) -> str | None:
         """Return the installed revision, or None if not installed."""
@@ -527,6 +557,28 @@ class Pihole:
             logger.warning("could not read machine IPv4 addresses: %s", completed.stderr.strip())
         return ipv4_addresses(completed.returncode, completed.stdout)
 
+    def tls_cert_path(self) -> str | None:
+        """Return the configured ``webserver.tls.cert`` value.
+
+        None when ``pihole.toml`` cannot answer.
+        """
+        return self._ftl_config_value(TLS_CERT_KEY)
+
+    def tls_charm_pem_digest(self) -> str | None:
+        """Return the SHA-256 hex digest of the charm-owned PEM file.
+
+        None when the file is absent.
+        """
+        path = self._snap_data / TLS_CHARM_PEM
+        try:
+            content = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        except OSError as err:
+            logger.warning("could not read the charm TLS PEM: %s", err)
+            return None
+        return pem_digest(content)
+
     def port53_released(self) -> bool:
         """Report whether port 53 is free for Pi-hole."""
         return resolved.is_port53_released(self._resolved_drop_in)
@@ -547,7 +599,7 @@ class Pihole:
         """Classify the admin password the charm holds."""
         return self._api.password_state(password)
 
-    def api_facts(self, password: str) -> ApiFacts:
+    def api_facts(self, password: str) -> APIFacts:
         """Establish both API facts from a single session."""
         return self._api.facts(password)
 
@@ -1062,7 +1114,7 @@ class Pihole:
         """
         try:
             self._api.await_ready(timeout)
-        except ApiTimeoutError as err:
+        except APITimeoutError as err:
             raise PiholeError(
                 operation="waiting for the Pi-hole HTTP API on port 80",
                 expected=f"an answer within {timeout:.0f}s",
@@ -1124,7 +1176,7 @@ class Pihole:
         """
         try:
             self._api.apply_config(password, config)
-        except ApiUnavailableError as err:
+        except APIUnavailableError as err:
             raise PiholeError(
                 operation="applying FTL config via PATCH /api/config",
                 expected="the API to accept the config",
@@ -1134,7 +1186,7 @@ class Pihole:
                     f"/var/snap/{SNAP_NAME}/common/var/log/pihole/FTL.log"
                 ),
             ) from err
-        except ApiConfigError as err:
+        except APIConfigError as err:
             raise PiholeError(
                 operation="applying FTL config via PATCH /api/config",
                 expected="the config to be accepted",
@@ -1154,6 +1206,158 @@ class Pihole:
         logger.info(
             "Applied FTL config for %d keys and verified them in pihole.toml.", len(config)
         )
+
+    def write_tls_certificate(self, pem: str) -> None:
+        """Write the combined PEM to the charm-owned path, mode 0600.
+
+        Read-back verifies both content and mode (rule 6). See
+        ADR-0011 §4.4.
+
+        Raises:
+            PiholeError: The file could not be written, or the read-back
+                does not match.
+        """
+        path = self._snap_data / TLS_CHARM_PEM
+        operation = f"writing the TLS certificate to {path}"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(pem, encoding="utf-8")
+            path.chmod(0o600)
+        except OSError as err:
+            raise PiholeError(
+                operation=operation,
+                expected="the PEM to be on disk",
+                actual=f"the write failed: {err}",
+                remedy=f"check permissions and free space on {path.parent}",
+            ) from err
+
+        # Read back content.
+        try:
+            on_disk = path.read_text(encoding="utf-8")
+        except OSError as err:
+            raise PiholeError(
+                operation=operation,
+                expected="the PEM to be readable",
+                actual=f"the read-back failed: {err}",
+                remedy=f"check permissions on {path}",
+            ) from err
+        if on_disk != pem:
+            raise PiholeError(
+                operation=operation,
+                expected="the PEM to match what was written",
+                actual="the file content does not match after the write",
+                remedy=f"check permissions on {path}",
+            )
+
+        # Read back mode.
+        try:
+            mode = path.stat().st_mode & 0o777
+        except OSError as err:
+            raise PiholeError(
+                operation=operation,
+                expected="the file mode to be readable",
+                actual=f"the stat failed: {err}",
+                remedy=f"check permissions on {path}",
+            ) from err
+        if mode != 0o600:
+            raise PiholeError(
+                operation=operation,
+                expected="mode 0600 on the PEM file",
+                actual=f"mode is {oct(mode)}",
+                remedy=f"run `chmod 600 {path}` on the machine",
+            )
+
+        logger.info("Wrote the TLS certificate to %s (mode 0600).", path)
+
+    def remove_tls_certificate(self) -> None:
+        """Delete the charm-owned PEM file. Idempotent.
+
+        Raises:
+            PiholeError: The file could not be deleted, or it survived
+                the deletion.
+        """
+        path = self._snap_data / TLS_CHARM_PEM
+        if not path.exists():
+            logger.debug("No charm TLS PEM to remove; nothing to do.")
+            return
+        operation = f"removing the TLS certificate at {path}"
+        try:
+            path.unlink()
+        except OSError as err:
+            raise PiholeError(
+                operation=operation,
+                expected="the PEM to be gone",
+                actual=f"the deletion failed: {err}",
+                remedy=f"run `rm -f {path}` on the machine",
+            ) from err
+        if path.exists():
+            raise PiholeError(
+                operation=operation,
+                expected="the PEM to be gone",
+                actual="it is still on disk",
+                remedy=f"run `rm -f {path}` on the machine",
+            )
+        logger.info("Removed the TLS certificate at %s.", path)
+
+    def verify_served_tls(self, timeout: float = TLS_VERIFY_TIMEOUT) -> None:
+        """TLS-handshake 127.0.0.1:443; compare the served leaf serial.
+
+        Bounded retry: FTL restarts asynchronously after the PATCH,
+        so the new certificate may not be served immediately. Neither
+        a PATCH's 200 nor an active service is evidence (rule 6). See
+        ADR-0011 §4.4.
+
+        Raises:
+            PiholeError: The charm PEM is unreadable or carries no
+                certificate, the handshake failed, or the served
+                certificate's serial does not match the written one.
+        """
+        path = self._snap_data / TLS_CHARM_PEM
+        try:
+            expected_pem = path.read_text(encoding="utf-8")
+        except OSError as err:
+            raise PiholeError(
+                operation="verifying the served TLS certificate",
+                expected="the charm PEM to be readable",
+                actual=f"could not read {path}: {err}",
+                remedy=f"check that {path} exists and is readable",
+            ) from err
+
+        # An uncaught ValueError would put the unit in error state, and
+        # `remove --force` skips the handler that restores host DNS.
+        try:
+            expected_leaf = extract_certificate_pem(expected_pem)
+        except ValueError as err:
+            raise PiholeError(
+                operation="verifying the served TLS certificate",
+                expected=f"{path} to carry a CERTIFICATE block",
+                actual=str(err),
+                remedy=f"delete {path}; the next reconcile rewrites it",
+            ) from err
+
+        deadline = self._monotonic() + timeout
+        last_error: str | None = None
+        while True:
+            try:
+                served_pem = self._tls_handshake(("127.0.0.1", 443))
+                if served_pem.strip() == expected_leaf.strip():
+                    logger.info("The served TLS certificate matches the charm PEM.")
+                    return
+                last_error = "the served certificate's serial does not match the written one"
+            except (OSError, ssl.SSLError) as err:
+                last_error = f"the TLS handshake failed: {err}"
+
+            if self._monotonic() >= deadline:
+                raise PiholeError(
+                    operation="verifying the served TLS certificate on 127.0.0.1:443",
+                    expected="the served certificate to match the charm PEM",
+                    actual=last_error or "the handshake never succeeded",
+                    remedy=(
+                        "check that FTL is running and serving on 443; "
+                        "see /var/snap/pihole-by-rajannpatel/common/var/log/pihole/FTL.log"
+                    ),
+                )
+            self._sleep(2.0)
 
     def _snap(self) -> snap.Snap | None:
         """Look the snap up, tolerating snapd not knowing about it."""

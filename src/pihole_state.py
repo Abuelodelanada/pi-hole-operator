@@ -1,8 +1,10 @@
 """The functional core: facts in, an ordered plan out.
 
-See ADR-0003 §2.5, ADR-0006 §2.9, and snap-constraints §4.4.
+See ADR-0003 §2.5, ADR-0006 §2.9, ADR-0011 §4.4,
+and snap-constraints §4.4.
 """
 
+import hashlib
 import ipaddress
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -90,6 +92,41 @@ DHCP_PORTS: tuple[tuple[PortProtocol, int], ...] = (("udp", 67),)
 See ADR-0006 §2.8.
 """
 
+# -- TLS constants. See ADR-0011 §4.4 and snap-constraints §5.3. ------
+
+TLS_CHARM_PEM = Path("etc/pihole/tls-charm.pem")
+"""The charm-owned PEM file, relative to ``$SNAP_DATA``.
+
+Used for host-side filesystem joins in ``pihole.py``
+(``self._snap_data / TLS_CHARM_PEM``). Not the launcher's ``tls.pem``:
+the launcher owns that file and FTL's self-regeneration logic recognises
+its own certificates by issuer.
+"""
+
+TLS_CHARM_PEM_SANDBOX = "/etc/pihole/tls-charm.pem"
+"""The in-sandbox absolute path FTL sees for the charm PEM.
+
+Used as the ``webserver.tls.cert`` config value and for drift
+comparison against ``pihole.toml``. FTL requires an absolute path
+(snap-constraints §5.3, verified live 2026-11-27: a relative path
+is rejected with HTTP 400).
+"""
+
+FTL_DEFAULT_TLS_CERT = "/etc/pihole/tls.pem"
+"""The FTL default for ``webserver.tls.cert``.
+
+The launcher's self-signed PEM. The charm reverts to this when the
+TLS relation is removed.
+"""
+
+TLS_CERT_KEY = "webserver.tls.cert"
+"""The FTL config key that points at the combined PEM file."""
+
+TLS_VERIFY_TIMEOUT = 30.0
+"""Seconds to wait for FTL to serve the new certificate on 443 after a
+restart.
+"""
+
 
 def config_value(toml: Mapping[str, object], key: str) -> object | None:
     """Walk one dotted key through a parsed TOML document.
@@ -118,6 +155,40 @@ class DhcpPool:
     end: str
     router: str
     netmask: str
+
+
+# -- TLS intent ADT. See ADR-0011 §4.4. --------------------------------
+
+
+@final
+@dataclass(frozen=True)
+class TLSOff:
+    """No TLS relation: serve the snap's self-signed baseline."""
+
+
+@final
+@dataclass(frozen=True)
+class TLSPending:
+    """A TLS relation exists but no certificate has been assigned.
+
+    ``provider_error`` carries the provider's error message verbatim
+    when a request was denied; None while the request is still
+    outstanding. See ADR-0011 §4.4.
+    """
+
+    provider_error: str | None = None
+
+
+@final
+@dataclass(frozen=True)
+class TLSReady:
+    """A certificate has been assigned and must be served."""
+
+    pem: str = field(repr=False)
+
+
+type TLSIntent = TLSOff | TLSPending | TLSReady
+"""What the charm intends for the admin UI's TLS certificate."""
 
 
 @final
@@ -187,7 +258,7 @@ See snap-constraints §7.3.
 
 @final
 @dataclass(frozen=True)
-class ApiFacts:
+class APIFacts:
     """The two facts one authenticated API session can establish.
 
     See snap-constraints §7.2.4.
@@ -229,6 +300,8 @@ class SnapPresent:
     dhcp_active: bool | None
     dhcp_pool: DhcpPool | None
     machine_ipv4_addresses: frozenset[str] | None
+    tls_cert_path: str | None
+    tls_charm_pem_digest: str | None
 
 
 type PiholeState = SnapAbsent | SnapPresent
@@ -239,7 +312,7 @@ type PiholeState = SnapAbsent | SnapPresent
 class PiholeIntent:
     """What the deployment is supposed to look like.
 
-    The password is `repr=False`. See ADR-0006 §2.1.
+    The password is `repr=False`. See ADR-0006 §2.1 and ADR-0011 §4.4.
     """
 
     admin_password: str = field(repr=False)
@@ -251,6 +324,7 @@ class PiholeIntent:
     gravity_schedule: str | None = None
     dhcp_enabled: bool = False
     dhcp_pool: DhcpPool | None = None
+    tls: TLSIntent = TLSOff()
 
 
 @final
@@ -354,13 +428,13 @@ class SetAdminPassword:
 
 @final
 @dataclass(frozen=True)
-class StartFtl:
+class StartFTL:
     """Start and enable the daemon the snap ships disabled."""
 
 
 @final
 @dataclass(frozen=True)
-class RestartFtl:
+class RestartFTL:
     """Restart the FTL daemon so capability warnings clear.
 
     See snap-constraints §3 and ADR-0003 §2.4.
@@ -371,7 +445,7 @@ class RestartFtl:
 
 @final
 @dataclass(frozen=True)
-class AwaitApi:
+class AwaitAPI:
     """Wait for the HTTP API, the only honest readiness signal."""
 
     timeout: float = API_READY_TIMEOUT
@@ -379,7 +453,7 @@ class AwaitApi:
 
 @final
 @dataclass(frozen=True)
-class SetFtlConfig:
+class SetFTLConfig:
     """Apply the drifted FTL keys over the HTTP API, in one PATCH.
 
     Sorted by key at construction. See ADR-0004 §5.5 and
@@ -444,20 +518,52 @@ class RemoveGravityTimer:
     """Remove the host drop-in, restoring the snap's own timer."""
 
 
+@final
+@dataclass(frozen=True)
+class WriteTLSCertificate:
+    """Write the combined PEM to the charm-owned path, mode 0600.
+
+    See ADR-0011 §4.4 and snap-constraints §5.3.
+    """
+
+    pem: str = field(repr=False)
+
+
+@final
+@dataclass(frozen=True)
+class RemoveTLSCertificate:
+    """Delete the charm-owned PEM file. Idempotent."""
+
+
+@final
+@dataclass(frozen=True)
+class VerifyServedTLS:
+    """TLS-handshake 127.0.0.1:443 and compare the served leaf's serial.
+
+    Neither a PATCH's 200 nor an active service is evidence the new
+    certificate is being served (rule 6). See ADR-0011 §4.4.
+    """
+
+    timeout: float = TLS_VERIFY_TIMEOUT
+
+
 type PiholeOutcome = (
     ReleasePort53
     | InstallSnap
     | HoldSnapRefresh
     | SetNtpServer
     | SetAdminPassword
-    | StartFtl
-    | RestartFtl
-    | AwaitApi
-    | SetFtlConfig
+    | StartFTL
+    | RestartFTL
+    | AwaitAPI
+    | SetFTLConfig
     | WaitForDhcpBind
     | ConnectPlugs
     | WriteGravityTimer
     | RemoveGravityTimer
+    | WriteTLSCertificate
+    | RemoveTLSCertificate
+    | VerifyServedTLS
     | Noop
 )
 
@@ -485,7 +591,7 @@ class PiholeFacts(Protocol):
         """What snapd reports about the FTL daemon."""
         ...
 
-    def api_facts(self, password: str) -> ApiFacts:
+    def api_facts(self, password: str) -> APIFacts:
         """Classify the password and probe readiness in one session."""
         ...
 
@@ -564,6 +670,38 @@ class PiholeFacts(Protocol):
         """
         ...
 
+    def tls_cert_path(self) -> str | None:
+        """The configured ``webserver.tls.cert`` value from pihole.toml.
+
+        None when the file cannot answer.
+        """
+        ...
+
+    def tls_charm_pem_digest(self) -> str | None:
+        """The SHA-256 hex digest of the charm-owned PEM file.
+
+        None when the file is absent.
+        """
+        ...
+
+
+def assemble_tls_pem(leaf: str, chain: list[str], key: str) -> str:
+    """Combine leaf, chain, and key into one PEM for FTL.
+
+    Order: leaf + chain + key. FTL reads one combined PEM with both a
+    ``CERTIFICATE`` and a ``PRIVATE KEY`` section. See snap-constraints
+    §5.3 and ADR-0011 §4.4.
+    """
+    parts = [leaf.strip()]
+    parts.extend(cert.strip() for cert in chain)
+    parts.append(key.strip())
+    return "\n".join(parts) + "\n"
+
+
+def pem_digest(pem: str) -> str:
+    """Return the SHA-256 hex digest of a PEM string."""
+    return hashlib.sha256(pem.encode()).hexdigest()
+
 
 def fetch(pihole: PiholeFacts, admin_password: str) -> PiholeState:
     """Read every fact the decision depends on, exactly once.
@@ -599,6 +737,8 @@ def fetch(pihole: PiholeFacts, admin_password: str) -> PiholeState:
         dhcp_active=pihole.dhcp_active(),
         dhcp_pool=pihole.dhcp_pool(),
         machine_ipv4_addresses=pihole.machine_ipv4_addresses(),
+        tls_cert_path=pihole.tls_cert_path(),
+        tls_charm_pem_digest=pihole.tls_charm_pem_digest(),
     )
 
 
@@ -637,8 +777,8 @@ def _bootstrap(intent: PiholeIntent) -> Sequence[PiholeOutcome]:
         ConnectPlugs(plugs=plugs_for(intent)),
         SetNtpServer(active=False),
         SetAdminPassword(intent.admin_password),
-        StartFtl(),
-        AwaitApi(),
+        StartFTL(),
+        AwaitAPI(),
     ]
     # Always-managed keys applied after the API is up. DHCP lands on
     # the first converge, gated by dhcp_unservable. See snap-constraints
@@ -648,7 +788,7 @@ def _bootstrap(intent: PiholeIntent) -> Sequence[PiholeOutcome]:
         ("dns.dnssec", intent.dnssec_enabled),
         ("ntp.sync.active", NTP_CLIENT_ACTIVE),
     ]
-    outcomes.append(SetFtlConfig(config=tuple(ftl_config), password=intent.admin_password))
+    outcomes.append(SetFTLConfig(config=tuple(ftl_config), password=intent.admin_password))
     if intent.gravity_schedule is not None:
         outcomes.append(WriteGravityTimer(schedule=intent.gravity_schedule))
     return tuple(outcomes)
@@ -670,7 +810,7 @@ def _converge(state: SnapPresent, intent: PiholeIntent) -> Sequence[PiholeOutcom
     if not state.port53_released:
         outcomes.append(ReleasePort53())
 
-    # Plug drift: ConnectPlugs before RestartFtl — capability
+    # Plug drift: ConnectPlugs before RestartFTL — capability
     # warnings clear only after a restart (snap-constraints §3).
     needed = frozenset(plugs_for(intent))
     restarted = False
@@ -681,10 +821,10 @@ def _converge(state: SnapPresent, intent: PiholeIntent) -> Sequence[PiholeOutcom
         # cannot have cleared yet. Force an FTL restart so the
         # warnings disappear on the next status check. The restart
         # itself is idempotent — if the daemon is already down,
-        # StartFtl brings it up instead.
+        # StartFTL brings it up instead.
         if state.ftl_enabled and state.ftl_active:
             outcomes.append(
-                RestartFtl(
+                RestartFTL(
                     reason="connecting plugs clears capability warnings only after a restart"
                 )
             )
@@ -697,17 +837,20 @@ def _converge(state: SnapPresent, intent: PiholeIntent) -> Sequence[PiholeOutcom
     if _needs_password(state.admin_password):
         outcomes.append(SetAdminPassword(intent.admin_password))
     if not (state.ftl_enabled and state.ftl_active):
-        outcomes.append(StartFtl())
+        outcomes.append(StartFTL())
     if ntp_step is not None or not state.api_ready or restarted:
-        outcomes.append(AwaitApi())
+        outcomes.append(AwaitAPI())
 
     drifted = _drifted_config(state, intent)
     if drifted:
-        outcomes.append(SetFtlConfig(config=drifted, password=intent.admin_password))
+        outcomes.append(SetFTLConfig(config=drifted, password=intent.admin_password))
 
     # DHCP: pool PATCH before active PATCH. See _dhcp_steps and
     # snap-constraints §4.4.
     outcomes.extend(_dhcp_steps(state, intent))
+
+    # TLS: file before PATCH, verify after. See ADR-0011 §4.4.
+    outcomes.extend(_tls_steps(state, intent))
 
     # Gravity timer drift in both directions: set writes, unset removes.
     if intent.gravity_schedule is None:
@@ -779,7 +922,7 @@ def _pool_config(pool: DhcpPool) -> tuple[tuple[str, str], ...]:
 
 def _dhcp_steps(
     state: SnapPresent, intent: PiholeIntent
-) -> tuple[SetFtlConfig | WaitForDhcpBind, ...]:
+) -> tuple[SetFTLConfig | WaitForDhcpBind, ...]:
     """The ordered DHCP corrections, or empty when a gate fires.
 
     Pool PATCH before active PATCH. See snap-constraints §4.4 and
@@ -793,7 +936,7 @@ def _dhcp_steps(
     if not intent.dhcp_enabled:
         if state.dhcp_active is not False:
             return (
-                SetFtlConfig(
+                SetFTLConfig(
                     config=(("dhcp.active", False),),
                     password=intent.admin_password,
                 ),
@@ -802,17 +945,17 @@ def _dhcp_steps(
 
     # Enabled: pool must be present (config validation guarantees it).
     assert intent.dhcp_pool is not None
-    steps: list[SetFtlConfig | WaitForDhcpBind] = []
+    steps: list[SetFTLConfig | WaitForDhcpBind] = []
     if state.dhcp_pool != intent.dhcp_pool:
         steps.append(
-            SetFtlConfig(
+            SetFTLConfig(
                 config=_pool_config(intent.dhcp_pool),
                 password=intent.admin_password,
             )
         )
     if state.dhcp_active is not True:
         steps.append(
-            SetFtlConfig(
+            SetFTLConfig(
                 config=(("dhcp.active", True),),
                 password=intent.admin_password,
             )
@@ -822,6 +965,75 @@ def _dhcp_steps(
         # ADR-0006 §2.9.
         steps.append(WaitForDhcpBind())
     return tuple(steps)
+
+
+def _tls_steps(state: SnapPresent, intent: PiholeIntent) -> tuple[PiholeOutcome, ...]:
+    """The ordered TLS corrections, or empty when converged.
+
+    File before PATCH (the PATCH auto-restarts FTL and must pick up
+    the new file). Content-only drift (renewal: file changed, path
+    unchanged) emits an explicit ``RestartFTL`` — there is no hot
+    reload (snap-constraints §5.3). See ADR-0011 §4.4.
+    """
+    match intent.tls:
+        case TLSOff():
+            return _tls_revert(state, intent.admin_password)
+        case TLSPending():
+            return ()
+        case TLSReady(pem=pem):
+            return _tls_apply(state, pem, intent.admin_password)
+        case _ as unreachable:
+            assert_never(unreachable)
+
+
+def _tls_revert(state: SnapPresent, password: str) -> tuple[PiholeOutcome, ...]:
+    """Revert to the FTL default when the TLS relation is gone."""
+    outcomes: list[PiholeOutcome] = []
+    if state.tls_cert_path == TLS_CHARM_PEM_SANDBOX:
+        outcomes.append(
+            SetFTLConfig(
+                config=((TLS_CERT_KEY, FTL_DEFAULT_TLS_CERT),),
+                password=password,
+            )
+        )
+    if state.tls_charm_pem_digest is not None:
+        outcomes.append(RemoveTLSCertificate())
+    return tuple(outcomes)
+
+
+def _tls_apply(state: SnapPresent, pem: str, password: str) -> tuple[PiholeOutcome, ...]:
+    """Apply the TLS certificate, or verify it is already served."""
+    outcomes: list[PiholeOutcome] = []
+    desired_digest = pem_digest(pem)
+    path_drifted = state.tls_cert_path != TLS_CHARM_PEM_SANDBOX
+    content_drifted = state.tls_charm_pem_digest != desired_digest
+
+    if not path_drifted and not content_drifted:
+        return ()
+
+    # File before PATCH: the PATCH auto-restarts FTL and must pick up
+    # the new file. See ADR-0011 §4.4.
+    if content_drifted:
+        outcomes.append(WriteTLSCertificate(pem=pem))
+
+    if path_drifted:
+        outcomes.append(
+            SetFTLConfig(
+                config=((TLS_CERT_KEY, TLS_CHARM_PEM_SANDBOX),),
+                password=password,
+            )
+        )
+        # The PATCH auto-restarts FTL; verify afterwards.
+        outcomes.append(VerifyServedTLS())
+    if not path_drifted and content_drifted:
+        # Content-only drift: no config change, so no automatic restart.
+        # Explicit restart needed — there is no hot reload (§5.3).
+        outcomes.append(
+            RestartFTL(reason="the TLS certificate changed; FTL needs a restart to serve it")
+        )
+        outcomes.append(VerifyServedTLS())
+
+    return tuple(outcomes)
 
 
 def dhcp_unservable(state: SnapPresent, intent: PiholeIntent) -> bool:
@@ -936,6 +1148,17 @@ def status_plan(
                 statuses.append(Blocked(dhcp_unservable_reason(state, intent)))
             if dhcp_port_blocked(state, intent):
                 statuses.append(Blocked(dhcp_port_blocked_reason(state)))
+            match intent.tls:
+                case TLSPending(provider_error=str() as error) if error:
+                    statuses.append(Blocked(error))
+                case TLSPending():
+                    statuses.append(
+                        Maintenance("waiting for a TLS certificate from the certificates provider")
+                    )
+                case TLSOff() | TLSReady():
+                    pass
+                case _ as unreachable:
+                    assert_never(unreachable)
         case SnapAbsent():
             pass
         case _ as unreachable:

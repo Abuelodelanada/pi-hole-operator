@@ -19,6 +19,9 @@ dependencies = [
     # PYDEPS of the vendored grafana_agent.cos_agent library (ADR-0008 §2.4).
     # The uv plugin does not install transitive deps of charm-libs.
     "cosl>=0.0.50",
+    # TLS certificates requirer library (ADR-0011 §4.2). PyPI, not
+    # charm-libs — the Charmhub v4 library is deprecated in its favour.
+    "charmlibs-interfaces-tls-certificates~=1.13",
 ]
 
 [dependency-groups]

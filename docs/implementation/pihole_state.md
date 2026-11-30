@@ -18,7 +18,7 @@ It imports neither `ops` nor any workload module, which has two consequences:
    [`tests/unit/test_pihole_state.py`](../../tests/unit/test_pihole_state.py).
 2. It is the only place a name shared by two workload modules can live without a
    cycle. `pihole.py` and `ftl_api.py` both import it, and neither imports the
-   other for anything but the `FtlApi` class itself. This is why the snap path
+   other for anything but the `FTLApi` class itself. This is why the snap path
    constants live here rather than in `pihole.py` (ADR-0009 §4).
 
 Reading `compute`, `_bootstrap`, `_converge` and their helpers (`_ntp_step`,
@@ -35,7 +35,7 @@ The module is organised in sections, each behind a `# --` divider in the file.
 
 ### Observed facts
 
-`ServiceStatus` (what snapd reports), `ApiFacts` (what one API session answers),
+`ServiceStatus` (what snapd reports), `APIFacts` (what one API session answers),
 and `AdminPasswordState` — a four-variant union mapping the four measured oracle
 outcomes from ADR-0007 §4.3:
 
@@ -141,7 +141,7 @@ function that only observes, and makes reaching for another intent field inside
 | Pool drift while DHCP is enabled | One atomic pool PATCH, then the `dhcp.active` PATCH | `snap set` cannot move the pool in place (invalid intermediate ranges abort the transaction); one `PATCH /api/config` applies it atomically (ADR-0006 §2.9). |
 | `version` is `None` on an installed snap | `SnapPresent.version: str \| None` | The snap may declare no version. `charm.py` matches `version=str() as version` so it only reports a real one. |
 | The installed revision is not the pin for this architecture | `InstallSnap()` again — a re-pin | The hold stops snapd's timer, but a manual `snap refresh` can still move the snap. The drift check is the second line of defence (ADR-0010). |
-| An NTP correction is needed | `AwaitApi()` appended too, for the same reason | The configure hook restarts FTL whenever a *changed* value lands, so a plan that closes 123/udp cannot trust a readiness fact read before it. |
+| An NTP correction is needed | `AwaitAPI()` appended too, for the same reason | The configure hook restarts FTL whenever a *changed* value lands, so a plan that closes 123/udp cannot trust a readiness fact read before it. |
 | `PasswordUnverified` | **Not** reapplied | A hash is already set; rewriting it while the daemon is down is churn, and the salt means the write cannot be verified anyway. |
 | `PasswordUnset` | Always reapplied | An empty `pwhash` means FTL accepts *any* password, so the config API is open to the network. |
 | Fully converged machine | `(Noop(),)`, never `()` | An empty sequence and "nothing to do" are different claims. `Noop` makes the second one explicit and gives `_apply` something to log. |
