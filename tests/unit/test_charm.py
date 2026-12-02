@@ -218,7 +218,12 @@ def test_a_fresh_machine_is_installed_started_and_gated(
     absent_snap.set_password.assert_called_once_with(ADMIN_PASSWORD)
     absent_snap.apply_ftl_config.assert_called_once_with(
         password=ADMIN_PASSWORD,
-        config={"dns.blocking.active": True, "dns.dnssec": False, "ntp.sync.active": False},
+        config={
+            "dns.blocking.active": True,
+            "dns.dnssec": False,
+            "misc.nice": -999,
+            "ntp.sync.active": False,
+        },
     )
 
 
@@ -810,6 +815,25 @@ def test_ntp_client_active_drift_applies_via_ftl_config(
     mock_pihole.set_ntp_server.assert_not_called()
 
 
+def test_misc_nice_drift_applies_via_ftl_config(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+):
+    # GIVEN a converged machine whose misc_nice fact is 0 — not the
+    # charm's fixed -999
+    mock_pihole.misc_nice.return_value = 0
+
+    # WHEN config-changed fires
+    ctx.run(ctx.on.config_changed(), base_state)
+
+    # THEN the drifted key is applied via the FTL API
+    mock_pihole.apply_ftl_config.assert_called_once_with(
+        password=ADMIN_PASSWORD, config={"misc.nice": -999}
+    )
+
+
 def test_an_invalid_config_value_blocks_without_converging(
     ctx: testing.Context[charm.PiholeCharm],
     base_state: testing.State,
@@ -1288,9 +1312,7 @@ def test_plug_drift_restarts_ftl(
 ):
     # GIVEN a converged machine where FTL is active but one required
     # plug is disconnected — the drift path that triggers RestartFTL
-    mock_pihole.connected_plugs.return_value = frozenset(
-        {"system-observe", "hardware-observe", "mount-observe"}
-    )
+    mock_pihole.connected_plugs.return_value = frozenset({"system-observe", "hardware-observe"})
 
     # WHEN the reconciler runs
     ctx.run(ctx.on.update_status(), base_state)

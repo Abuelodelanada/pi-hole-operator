@@ -1,7 +1,10 @@
-"""Stage 3 integration tests: plugs, snap-check, actions, gravity timer.
+"""Actions and diagnostics integration tests.
 
-Pins the snap-check exit codes — the wiki documents none — and proves
-that capability warnings are absent after plugs are connected.
+Plugs, snap-check, the actions, and the gravity timer drop-in.
+
+Pins the snap-check exit codes — the wiki documents none — and asserts
+the charm's fixed intent in ``pihole.toml`` (ADR-0006 §2.3). Carries
+Stage 3's acceptance (docs/roadmap.md).
 """
 
 import re
@@ -11,8 +14,8 @@ import jubilant
 
 from pihole_state import SNAP_NAME, UNCONDITIONAL_PLUGS
 from tests.integration.conftest import APP_NAME, DEPLOY_TIMEOUT, settled
+from tests.integration.test_config import toml_value
 
-FTL_LOG = f"/var/snap/{SNAP_NAME}/common/var/log/pihole/FTL.log"
 PIHOLE_CMD = f"/snap/bin/{SNAP_NAME}.pihole"
 GRAVITY_TIMER_UNIT = f"snap.{SNAP_NAME}.gravity-sync.timer"
 GRAVITY_TIMER_DROP_IN = f"/etc/systemd/system/{GRAVITY_TIMER_UNIT}.d/override.conf"
@@ -43,42 +46,19 @@ def test_unconditional_plugs_are_connected(juju: jubilant.Juju, deployed: jubila
         )
 
 
-def test_ftl_log_is_free_of_capability_warnings(juju: jubilant.Juju, deployed: jubilant.Juju):
-    """FTL.log has no CAP_SYS_TIME, CAP_SYS_NICE, or /proc/ warnings.
+def test_charm_disables_misc_nice_and_ntp_client(juju: jubilant.Juju, deployed: jubilant.Juju):
+    """The charm's fixed intent disables misc.nice and ntp.sync.active.
 
-    These warnings appear when time-control, process-control, and
-    system-observe are disconnected. After convergence with all five
-    unconditional plugs connected and FTL started, the log must be
-    clean.
+    misc.nice is held at -999 (FTL's "disable niceness" value) because
+    an unprivileged container cannot grant CAP_SYS_NICE. ntp.sync.active
+    is always False because the host's own time sync owns the clock.
+    See ADR-0006 §2.3.
     """
-    result = juju.exec(
-        f"grep -c 'CAP_SYS_TIME\\|CAP_SYS_NICE\\|/proc/' {FTL_LOG} || true",
-        unit=f"{APP_NAME}/0",
-    )
-    warnings = result.stdout.strip()
-    assert warnings == "0", f"capability warnings found in FTL.log: {warnings}"
-
-
-def test_no_capability_denials_for_pihole_snap(juju: jubilant.Juju, deployed: jubilant.Juju):
-    """Dmesg is free of the AppArmor denials the plugs cause.
-
-    Scoped to `operation="capable"` and `/proc/*/comm` opens — the two
-    denial shapes that disconnected plugs produce (snap-constraints
-    section 3), and which connecting them clears. NOT scoped to every
-    DENIED mentioning the snap: strict confinement emits noise no
-    charm action can remove — curl probing `/etc/ldap/ldap.conf` during
-    gravity downloads, and snap-check itself being denied `dmesg` by
-    its own sandbox. Both observed on a converged, fully-plugged unit;
-    asserting their absence asserts something undeliverable.
-    """
-    result = juju.exec(
-        f"dmesg | grep -E 'DENIED.*{SNAP_NAME}.*operation=\"capable\"' "
-        f"|| dmesg | grep -E 'DENIED.*{SNAP_NAME}.*name=\"/proc/.*/comm\"' "
-        "|| true",
-        unit=f"{APP_NAME}/0",
-    )
-    denied = result.stdout.strip()
-    assert denied == "", f"capability/comm AppArmor denials found in dmesg: {denied}"
+    # GIVEN a converged unit
+    # WHEN pihole.toml is parsed
+    # THEN the charm's fixed intent has landed
+    assert toml_value(deployed, "misc", "nice") == -999
+    assert toml_value(deployed, "ntp", "sync", "active") is False
 
 
 # -- snap-check. -------------------------------------------------------

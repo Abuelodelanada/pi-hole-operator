@@ -1,5 +1,6 @@
 # Build artifacts
 *.charm
+*.egg-info/
 
 # Environments and caches
 /.venv

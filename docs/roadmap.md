@@ -81,8 +81,9 @@ Proves the toolchain before any workload risk enters.
   connecting `process-control` no longer silences the `CAP_SYS_NICE` warning
   in `FTL.log` (verified on a fresh Juju-created container *and* on the
   operator's production container, machine 7). The charm's runtime
-  capability guarantees therefore differ between VM and container; tracked in
-  BACKLOG.md.
+  capability guarantees therefore differ between VM and container. The
+  BACKLOG entry this note once pointed to was never written; **resolved
+  2026-12-02** by holding `misc.nice` at `-999` (ADR-0006 §2.3).
 
 **Acceptance**
 
@@ -297,9 +298,10 @@ hatches.
 **Deliverables**
 
 - `connect_plugs()` — idempotent, safe every reconcile. `system-observe`,
-  `hardware-observe`, `mount-observe`, `time-control`, `process-control`
-  unconditionally today; `network-control`/`firewall-control` join with
-  DHCP (Stage 7). **Read `snap connections` back** — the snap's own docs
+  `hardware-observe`, `mount-observe` unconditionally today
+  (`time-control`/`process-control` were dropped 2026-12-02, when the charm
+  stopped using what they buy — ADR-0006 §2.3, amended);
+  `network-control`/`firewall-control` join with DHCP (Stage 7). **Read `snap connections` back** — the snap's own docs
   warn that store auto-connection and `--dangerous` installs produce
   different states.
 - `snap_check()` mapping exit codes into status: `0` OK, `1` config error
@@ -345,7 +347,10 @@ hatches.
       downloads, and snap-check itself denied `dmesg` by its own sandbox — both
       observed on a converged, fully-plugged unit. The assertion is scoped to
       what connecting the plugs actually clears: `operation="capable"`
-      denials and `/proc/*/comm` opens.
+      denials and `/proc/*/comm` opens. *Both tests replaced 2026-12-02:
+      they observed FTL and AppArmor rather than the charm, and the `dmesg`
+      one passed vacuously in containers. The successor asserts the charm's
+      fixed intent in `pihole.toml` (ADR-0006 §2.3).*
 - [x] The gravity timer drop-in is written, loaded, and removed cleanly.
 - [x] `charm-reviewer` clean (2026-09-21, fifth pass over the slice that
       closes this stage). Five passes, each finding what the previous one's
@@ -629,8 +634,9 @@ here.**
 | ~~2~~ | ~~Is `setpassword` cheap enough to run unconditionally?~~ | — | **Resolved 2026-08-07** → [ADR-0007 §4.2](adr/0007-admin-password-handling.md): use the `/api/auth` oracle |
 | ~~3~~ | ~~Which DHCP key naming scheme lands in `pihole.toml`?~~ | — | **Resolved 2026-09-22** → flat scheme, [ADR-0006 §2.9](adr/0006-configuration-surface.md) |
 | ~~4~~ | ~~Does DHCP work end-to-end under strict confinement with port 67 free?~~ | — | **Resolved 2026-09-22** → [ADR-0006 §2.9](adr/0006-configuration-surface.md) |
+| 5 | Does the integration suite run on hosted runners — a Juju LXD bootstrap on arm64, inside the 6-hour job limit? | Enabling the scheduled snap bump with auto-merge | [ADR-0012 §6](adr/0012-automated-snap-revision-bump.md) |
 
-All spikes are resolved. **Nothing blocks any stage.**
+No charm stage is blocked. Spike 5 blocks only the release automation.
 
 Non-blocking, tracked in [BACKLOG.md](BACKLOG.md): the `core26` support matrix and
 the `cos_agent` PyPI migration question.
@@ -649,7 +655,9 @@ the `cos_agent` PyPI migration question.
   container on 2026-09-23**. The container move did uncover a divergence the
   VMs had hidden: with `process-control` connected, FTL still logs
   `CAP_SYS_NICE` warnings in a container (verified on the operator's
-  production container, machine 7).
+  production container, machine 7) — resolved 2026-12-02 by holding
+  `misc.nice` at `-999` (ADR-0006 §2.3). Also: `dmesg` is unreadable inside a
+  container, so a test cannot observe AppArmor denials from the unit.
 - Gravity bootstrap is asynchronous and downloads a blocklist. Budget 900s and
   assert on `pihole api dns/blocking`, not on unit status alone.
 - **Do not test `juju expose`.** The LXD provider implements no firewaller, so

@@ -71,6 +71,9 @@ NTP_SYNC_ACTIVE_KEY = "ntp.sync.active"
 the system clock.
 """
 
+MISC_NICE_KEY = "misc.nice"
+"""FTL's process-niceness key, held at -999 to disable niceness."""
+
 UPSTREAM_DNS_KEY = "dns.upstreams"
 LISTENING_MODE_KEY = "dns.listeningMode"
 BLOCKING_ACTIVE_KEY = "dns.blocking.active"
@@ -502,6 +505,14 @@ class Pihole:
         None when `pihole.toml` cannot answer.
         """
         return self._ftl_config_bool(NTP_SYNC_ACTIVE_KEY)
+
+    def misc_nice(self) -> int | None:
+        """Return ``misc.nice`` as ``pihole.toml`` holds it.
+
+        None when the file cannot answer or the value is not an int.
+        """
+        value = config_value(self._read_toml(), MISC_NICE_KEY)
+        return value if isinstance(value, int) else None
 
     def upstream_dns(self) -> tuple[str, ...] | None:
         """Return `dns.upstreams` as a tuple, or None if unreadable."""

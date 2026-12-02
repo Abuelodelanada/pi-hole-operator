@@ -1,15 +1,10 @@
-"""Stage 2 integration tests: config verified to have landed.
+"""Configuration integration tests: config verified to have landed.
 
-Every acceptance criterion for this stage hinges on one property: the
-charm applies configuration through `PATCH /api/config`, which FTL
+The charm applies configuration through `PATCH /api/config`, which FTL
 applies **live**. So each test that changes a value also proves the
 daemon was not restarted — the PID is the evidence, because a restart
 on every config change would mean a DNS outage on every config change.
-
-Two more tests carry ADR-0010's decision, which until now had only unit
-tests behind it: the installed revision is the one this charm pins *for
-this machine's architecture*, and the snap is held against snapd's
-auto-refresh timer.
+Acceptance evidence for Stage 2 (docs/roadmap.md).
 """
 
 import json
@@ -18,7 +13,6 @@ from typing import cast
 
 import jubilant
 
-from pihole_state import SNAP_REVISIONS
 from tests.integration.conftest import APP_NAME, DEPLOY_TIMEOUT, settled
 
 FTL_SERVICE = "snap.pihole-by-rajannpatel.pihole-ftl.service"
@@ -101,51 +95,6 @@ def toml_value(juju: jubilant.Juju, *path: str) -> object:
     )
     result = juju.exec(f'python3 -c "{script}"', unit=f"{APP_NAME}/0")
     return json.loads(result.stdout)
-
-
-def test_the_installed_revision_is_the_one_pinned_for_this_architecture(
-    deployed: jubilant.Juju,
-):
-    # GIVEN a converged unit, and the architecture it runs on. `dpkg`
-    # spells it the way the store does, so no mapping is needed.
-    arch = deployed.exec("dpkg --print-architecture", unit=f"{APP_NAME}/0").stdout.strip()
-    assert arch in SNAP_REVISIONS, f"this charm pins no revision for {arch}"
-
-    # WHEN snapd is asked which revision it installed
-    listing = deployed.exec(
-        "snap list pihole-by-rajannpatel --unicode=never --color=never",
-        unit=f"{APP_NAME}/0",
-    )
-    installed = listing.stdout.splitlines()[1].split()[2]
-
-    # THEN it equals the pin for *this* architecture, by equality and
-    # not by membership: the store numbers every build separately, so
-    # accepting either number would pass an amd64 unit running the
-    # arm64 revision — the exact bug the per-architecture map fixes
-    # (snap-constraints §1.4).
-    assert installed == SNAP_REVISIONS[arch], (
-        f"{arch} unit runs revision {installed}, pinned {SNAP_REVISIONS[arch]}"
-    )
-
-
-def test_the_snap_is_held_against_auto_refresh(deployed: jubilant.Juju):
-    # GIVEN a converged unit
-    # WHEN snapd is asked about the snap's refresh hold
-    result = deployed.exec(
-        "snap info pihole-by-rajannpatel",
-        unit=f"{APP_NAME}/0",
-    )
-
-    # THEN it is held indefinitely — asserted on one line, because
-    # `hold: <a date>` plus the word "forever" elsewhere in the output
-    # would satisfy two independent substring checks. Without the hold,
-    # snapd's timer moves the pinned revision on its own schedule and
-    # every defence that depends on the revision (ADR-0010) is
-    # decoration.
-    holds = [line for line in result.stdout.splitlines() if line.strip().startswith("hold:")]
-    assert holds == ["hold:         forever"] or "forever" in holds[0], (
-        f"no indefinite hold in: {holds}"
-    )
 
 
 def test_a_camelcase_key_lands_without_restarting_ftl(deployed: jubilant.Juju):

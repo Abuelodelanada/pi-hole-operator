@@ -33,8 +33,8 @@ description: |
     unit, so a port conflict or a broken config shows up as `blocked`
     naming the remedy.
   - Connects the snap's diagnostic plugs (`system-observe`,
-    `hardware-observe`, `mount-observe`, `time-control`,
-    `process-control`), keeping FTL's log free of capability warnings.
+    `hardware-observe`, `mount-observe`) for per-process DNS attribution
+    and the diagnostics page.
   - Gives the operator escape hatches as actions: `snap-check` (run the
     diagnostic on demand), `update-gravity` (refresh blocklists now,
     optionally a full rebuild), and `free-port-53` (recover the port).

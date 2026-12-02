@@ -20,7 +20,14 @@ above did not work: `Snap-Device-Architecture` does not narrow `channel-map`, so
 the loop returned every architecture on every pass. One query filtering on
 `(track, risk)` and reading `channel['architecture']`, with its output pasted in;
 `unsquashfs` given per-revision targets. Found by review before the first bump.
+**Amended:** 2026-12-02 — §4's bump ritual is no longer executed by hand: a
+daily workflow detects a new `latest/stable` pair, runs the ritual's checks,
+and merges the bump to `latest/edge` only when the integration suite passes on
+both architectures ([ADR-0012](0012-automated-snap-revision-bump.md)). The
+decision itself is unchanged — the pin is still charm policy, and §4's manual
+procedure remains the fallback when the workflow flags a candidate for review.
 **Related:** [ADR-0006: Configuration Surface](0006-configuration-surface.md),
+[ADR-0012: Automated Snap Revision Bump](0012-automated-snap-revision-bump.md),
 [snap-constraints §1](../snap-constraints.md), [snap-constraints §1.4](../snap-constraints.md)
 
 ---

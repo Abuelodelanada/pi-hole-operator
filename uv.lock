@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.14"
 
 [[package]]
@@ -387,6 +387,7 @@ dev = [
     { name = "pytest" },
     { name = "pytest-cov" },
     { name = "pytest-jubilant" },
+    { name = "pyyaml" },
     { name = "ruff" },
 ]
 
@@ -410,6 +411,7 @@ dev = [
     { name = "pytest" },
     { name = "pytest-cov" },
     { name = "pytest-jubilant", specifier = ">=2.2,<3" },
+    { name = "pyyaml" },
     { name = "ruff" },
 ]
 

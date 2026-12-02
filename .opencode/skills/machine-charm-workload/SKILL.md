@@ -77,9 +77,10 @@ pihole.start(enable=True)
 `SnapCache()` is the mock point in tests of the workload module.
 
 For this snap specifically, `ensure()` is not enough — see the `pihole-snap`
-skill. The charm additionally needs `snap connect` for five unconditional plugs
-(`system-observe`, `hardware-observe`, `mount-observe`, `time-control`,
-`process-control`) plus two DHCP-only plugs (`network-control`, `firewall-control`)
+skill. The charm additionally needs `snap connect` for the unconditional plugs
+(`system-observe`, `hardware-observe`, `mount-observe` — the list lives in
+`UNCONDITIONAL_PLUGS`, `src/pihole_state.py`) plus the DHCP-only plugs
+(`network-control`, `firewall-control`)
 that are retained after DHCP is disabled (ADR-0006 §2.9: a connected plug is
 passive and re-connecting on drift avoids a restart). Config goes through the
 FTL HTTP API with read-back — `snap set` cannot reach the camelCase keys at all

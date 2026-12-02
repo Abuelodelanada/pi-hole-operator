@@ -65,6 +65,9 @@ would compete with the host daemon. See ADR-0006 §2.3 (amended
 2026-11-19).
 """
 
+MISC_NICE = -999
+"""FTL's "disable niceness" value, held fixed. See ADR-0006 §2.3."""
+
 GRAVITY_TIMER_UNIT = "snap.pihole-by-rajannpatel.gravity-sync.timer"
 """The systemd timer unit that drives the weekly gravity update."""
 
@@ -78,8 +81,6 @@ UNCONDITIONAL_PLUGS: tuple[str, ...] = (
     "system-observe",
     "hardware-observe",
     "mount-observe",
-    "time-control",
-    "process-control",
 )
 """Plugs this charm always connects. See snap-constraints §3."""
 
@@ -291,6 +292,7 @@ class SnapPresent:
     port67_free: bool
     ntp_server_active: bool | None
     ntp_client_active: bool | None
+    misc_nice: int | None
     upstream_dns: tuple[str, ...] | None
     listening_mode: str | None
     blocking_enabled: bool | None
@@ -460,12 +462,12 @@ class SetFTLConfig:
     snap-constraints §7.2.8.
     """
 
-    config: tuple[tuple[str, str | bool | tuple[str, ...]], ...]
+    config: tuple[tuple[str, str | bool | int | tuple[str, ...]], ...]
     password: str = field(repr=False)
 
     def __init__(
         self,
-        config: tuple[tuple[str, str | bool | tuple[str, ...]], ...],
+        config: tuple[tuple[str, str | bool | int | tuple[str, ...]], ...],
         password: str,
     ) -> None:
         """Store the config sorted by key for deterministic ordering."""
@@ -617,6 +619,13 @@ class PiholeFacts(Protocol):
         """
         ...
 
+    def misc_nice(self) -> int | None:
+        """`misc.nice` as `pihole.toml` holds it.
+
+        None when the file cannot answer or the value is not an int.
+        """
+        ...
+
     def upstream_dns(self) -> tuple[str, ...] | None:
         """`dns.upstreams` as `pihole.toml` holds it.
 
@@ -728,6 +737,7 @@ def fetch(pihole: PiholeFacts, admin_password: str) -> PiholeState:
         port67_free=pihole.port67_free(),
         ntp_server_active=pihole.ntp_server_active(),
         ntp_client_active=pihole.ntp_client_active(),
+        misc_nice=pihole.misc_nice(),
         upstream_dns=pihole.upstream_dns(),
         listening_mode=pihole.listening_mode(),
         blocking_enabled=pihole.blocking_enabled(),
@@ -783,10 +793,11 @@ def _bootstrap(intent: PiholeIntent) -> Sequence[PiholeOutcome]:
     # Always-managed keys applied after the API is up. DHCP lands on
     # the first converge, gated by dhcp_unservable. See snap-constraints
     # §4.4.
-    ftl_config: list[tuple[str, str | bool | tuple[str, ...]]] = [
+    ftl_config: list[tuple[str, str | bool | int | tuple[str, ...]]] = [
         ("dns.blocking.active", intent.blocking_enabled),
         ("dns.dnssec", intent.dnssec_enabled),
         ("ntp.sync.active", NTP_CLIENT_ACTIVE),
+        ("misc.nice", MISC_NICE),
     ]
     outcomes.append(SetFTLConfig(config=tuple(ftl_config), password=intent.admin_password))
     if intent.gravity_schedule is not None:
@@ -872,12 +883,12 @@ def _ntp_step(state: SnapPresent, intent: PiholeIntent) -> SetNtpServer | None:
 def _drifted_config(
     state: SnapPresent,
     intent: PiholeIntent,
-) -> tuple[tuple[str, str | bool | tuple[str, ...]], ...]:
+) -> tuple[tuple[str, str | bool | int | tuple[str, ...]], ...]:
     """The FTL keys whose current value differs from intent.
 
     Unmanaged keys (None in intent) never drift. See ADR-0004 §5.4.
     """
-    drifted: list[tuple[str, str | bool | tuple[str, ...]]] = []
+    drifted: list[tuple[str, str | bool | int | tuple[str, ...]]] = []
     if intent.upstream_dns is not None and state.upstream_dns != intent.upstream_dns:
         drifted.append(("dns.upstreams", intent.upstream_dns))
     if intent.listening_mode is not None and state.listening_mode != intent.listening_mode:
@@ -890,6 +901,8 @@ def _drifted_config(
     # tri-state: the read-back after the PATCH adjudicates.
     if state.ntp_client_active is not False:
         drifted.append(("ntp.sync.active", NTP_CLIENT_ACTIVE))
+    if state.misc_nice != MISC_NICE:
+        drifted.append(("misc.nice", MISC_NICE))
     return tuple(drifted)
 
 

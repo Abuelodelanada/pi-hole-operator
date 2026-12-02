@@ -237,7 +237,7 @@ revision).
 - **Watch the `opentelemetry-collector` channel pointer.** The 26.04 builds
   exist in track `0.130` but the channel's amd64 recommendation serves the 22.04
   build, so deploys pin the revision by hand. When the pointer serves 26.04, the
-  pin in `test_stage5.py` can go. (ADR-0002's header `Amended:` lines,
+  pin in `test_cos_agent.py` can go. (ADR-0002's header `Amended:` lines,
   ADR-0008 §3)
 - **`docs/implementation/`** — one document per module as it lands, following the
   house format: header metadata (module, ADR link), Purpose, Design, Edge Cases

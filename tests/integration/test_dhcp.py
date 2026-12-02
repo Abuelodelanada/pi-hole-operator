@@ -1,4 +1,4 @@
-"""Stage 7.b integration tests: DHCP server mode.
+"""DHCP integration tests: DHCP server mode.
 
 The servable test is gated behind ``@pytest.mark.dhcp`` because port 67
 is likely occupied by LXD's ``lxdbr0`` dnsmasq, and enabling DHCP on a
@@ -6,6 +6,8 @@ conflicting port crash-loops the daemon. A plain ``tox -e integration``
 excludes it; run ``tox -e integration -- -m dhcp`` to include it. The
 unservable test is ungated: its pool is in a documentation range that
 cannot match, so DHCP never enables and there is no crash-loop risk.
+
+Carries Stage 7's acceptance (docs/roadmap.md).
 """
 
 import jubilant

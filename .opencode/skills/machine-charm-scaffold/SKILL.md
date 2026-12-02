@@ -375,14 +375,15 @@ tests/
     test_pihole_config.py
     test_resolved.py
     test_filterwarnings_guard.py
+    test_snap_bump.py
   integration/
     conftest.py
-    test_deploy.py
-    test_stage1.py
-    test_stage2.py
-    test_stage3.py
-    test_stage5.py
-    test_stage7.py
+    test_lifecycle.py   # one file per concern, not per stage; each file is
+    test_config.py      # one deployment, so split only for a concern that
+    test_actions_and_diagnostics.py   # needs a model of its own
+    test_cos_agent.py
+    test_dhcp.py
+    test_tls.py
 ```
 
 The `src/charm.py` / `src/pihole.py` split is mandatory. See

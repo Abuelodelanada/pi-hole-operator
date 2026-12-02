@@ -97,6 +97,7 @@ def converged(**overrides: object) -> SnapPresent:
         port67_free=True,
         ntp_server_active=False,
         ntp_client_active=False,
+        misc_nice=-999,
         upstream_dns=None,
         listening_mode=None,
         blocking_enabled=True,
@@ -134,6 +135,7 @@ class FactsStub:
     port67_free_value: bool = True
     ntp: bool | None = False
     ntp_client: bool | None = False
+    misc_nice_value: int | None = -999
     upstreams: tuple[str, ...] | None = None
     mode: str | None = None
     blocking: bool | None = True
@@ -200,6 +202,11 @@ class FactsStub:
         """Report whether FTL's NTP client is enabled."""
         self.reads.append("ntp_client_active")
         return self.ntp_client
+
+    def misc_nice(self) -> int | None:
+        """Report misc.nice as pihole.toml holds it."""
+        self.reads.append("misc_nice")
+        return self.misc_nice_value
 
     def upstream_dns(self) -> tuple[str, ...] | None:
         """Report the upstream DNS servers."""
@@ -280,6 +287,7 @@ def test_absent_snap_yields_the_whole_ordered_install_sequence():
             config=(
                 ("dns.blocking.active", True),
                 ("dns.dnssec", False),
+                ("misc.nice", -999),
                 ("ntp.sync.active", False),
             ),
         ),
@@ -496,6 +504,7 @@ def test_fetch_reads_every_fact_exactly_once():
         "installed_revision",
         "listening_mode",
         "machine_ipv4_addresses",
+        "misc_nice",
         "ntp_client_active",
         "ntp_server_active",
         "pinned_revision",
@@ -802,6 +811,42 @@ def test_ntp_client_active_none_drifts_to_false():
     assert outcomes == (SetFTLConfig(password=PASSWORD, config=(("ntp.sync.active", False),)),)
 
 
+# -- misc.nice drift. --------------------------------------------------
+
+
+def test_misc_nice_converged_yields_noop():
+    # GIVEN a converged machine where misc_nice is already -999
+    state = converged(misc_nice=-999)
+
+    # WHEN the plan is computed
+    outcomes = compute(state, INTENT)
+
+    # THEN nothing happens
+    assert outcomes == (Noop(),)
+
+
+def test_misc_nice_drifted_drifts_to_minus_999():
+    # GIVEN a machine where misc_nice is not -999 (a drifted value)
+    state = converged(misc_nice=0)
+
+    # WHEN the plan is computed
+    outcomes = compute(state, INTENT)
+
+    # THEN the drifted key is applied via the API
+    assert outcomes == (SetFTLConfig(password=PASSWORD, config=(("misc.nice", -999),)),)
+
+
+def test_misc_nice_none_drifts_to_minus_999():
+    # GIVEN a machine where misc_nice is None (unreadable TOML)
+    state = converged(misc_nice=None)
+
+    # WHEN the plan is computed
+    # THEN unknown drifts to the correction — the read-back after the
+    # PATCH adjudicates
+    outcomes = compute(state, INTENT)
+    assert outcomes == (SetFTLConfig(password=PASSWORD, config=(("misc.nice", -999),)),)
+
+
 # -- The per-architecture pin (ADR-0010). ------------------------------
 
 
@@ -853,25 +898,23 @@ def test_plugs_for_returns_the_unconditional_plugs_only():
     # WHEN the required plugs are computed
     plugs = plugs_for(INTENT)
 
-    # THEN only the five unconditional plugs are returned
+    # THEN only the unconditional plugs are returned
     assert plugs == UNCONDITIONAL_PLUGS
 
 
 def test_disconnected_plugs_yield_connectplugs_and_restartftl():
     # GIVEN a converged machine where one required plug is disconnected
-    state = converged(
-        connected_plugs=frozenset({"system-observe", "hardware-observe", "mount-observe"})
-    )
+    state = converged(connected_plugs=frozenset({"system-observe", "hardware-observe"}))
 
     # WHEN the plan is computed
     outcomes = compute(state, INTENT)
 
-    # THEN the two missing plugs are connected, and because capability
+    # THEN the missing plug is connected, and because capability
     # warnings clear only after a restart, FTL is restarted — and the
     # restart is gated: the API is down until it comes back, so AwaitAPI
     # follows rather than leaving an unguarded bounce.
     assert outcomes == (
-        ConnectPlugs(plugs=("process-control", "time-control")),
+        ConnectPlugs(plugs=("mount-observe",)),
         RestartFTL(reason="connecting plugs clears capability warnings only after a restart"),
         AwaitAPI(),
     )
@@ -967,7 +1010,7 @@ def test_disconnected_plugs_with_ftl_not_active_skips_restart():
     # GIVEN a machine where plugs are disconnected but FTL is not active
     # — the daemon is down, so there is nothing to restart
     state = converged(
-        connected_plugs=frozenset({"system-observe", "hardware-observe", "mount-observe"}),
+        connected_plugs=frozenset({"system-observe", "hardware-observe"}),
         ftl_enabled=False,
         ftl_active=False,
         api_ready=False,
