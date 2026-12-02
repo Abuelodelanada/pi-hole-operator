@@ -1,7 +1,12 @@
-"""Stage 1 integration tests: DNS, the API, and getting the host back.
+"""Lifecycle integration tests: deploy, serve, and give the host back.
 
-These run against a live model and are never run by `tox -e unit`. Two
-of them are the whole point of the stage:
+A single deployment carries the whole lifecycle. It reaches `active`
+with no relations, runs the snap revision this charm pins (held against
+auto-refresh), takes port 53 from `systemd-resolved`, serves DNS and the
+API from the first boot, owns the admin password, and restores host DNS
+on removal. Acceptance evidence for Stages 0, 1 and 2 (docs/roadmap.md).
+
+Two of these are the point of the file:
 
 * **removal restores host DNS.** The snap cannot do it — strict
   confinement stops it from touching `/etc/systemd` — so if the charm's
@@ -12,9 +17,10 @@ of them are the whole point of the stage:
   redirects DNS for the whole network. From localhost the test would
   pass for the wrong reason, so it deliberately does not run there.
 
-`juju exec --unit` is used rather than `--machine`: the former runs as
-root in a hook context, the latter as `ubuntu`, where `snap get` can
-fail on permissions.
+The removal test must stay last: it deploys and removes applications of
+its own. `juju exec --unit` is used rather than `--machine`: the former
+runs as root in a hook context, the latter as `ubuntu`, where `snap get`
+can fail on permissions.
 """
 
 import json
@@ -22,6 +28,7 @@ import pathlib
 
 import jubilant
 
+from pihole_state import SNAP_REVISIONS
 from tests.integration.conftest import APP_NAME, BASE, DEPLOY_TIMEOUT
 
 RESOLVED_DROP_IN = "/etc/systemd/resolved.conf.d/pihole.conf"
@@ -36,6 +43,65 @@ def unit_address(juju: jubilant.Juju) -> str:
     address = unit.public_address or unit.address
     assert address, "the unit has no address to reach it on"
     return address
+
+
+def test_deploys_active_with_no_relations(deployed: jubilant.Juju, app_name: str):
+    # GIVEN a freshly deployed single unit in an LXD container
+    status = deployed.status()
+
+    # WHEN its application status is read
+    app = status.apps[app_name]
+
+    # THEN it is active, and it got there without being integrated with
+    # anything
+    assert jubilant.all_active(status, app_name)
+    assert app.app_status.current == "active"
+    assert not app.relations
+
+
+def test_the_installed_revision_is_the_one_pinned_for_this_architecture(
+    deployed: jubilant.Juju,
+):
+    # GIVEN a converged unit, and the architecture it runs on. `dpkg`
+    # spells it the way the store does, so no mapping is needed.
+    arch = deployed.exec("dpkg --print-architecture", unit=f"{APP_NAME}/0").stdout.strip()
+    assert arch in SNAP_REVISIONS, f"this charm pins no revision for {arch}"
+
+    # WHEN snapd is asked which revision it installed
+    listing = deployed.exec(
+        "snap list pihole-by-rajannpatel --unicode=never --color=never",
+        unit=f"{APP_NAME}/0",
+    )
+    installed = listing.stdout.splitlines()[1].split()[2]
+
+    # THEN it equals the pin for *this* architecture, by equality and
+    # not by membership: the store numbers every build separately, so
+    # accepting either number would pass an amd64 unit running the
+    # arm64 revision — the exact bug the per-architecture map fixes
+    # (snap-constraints §1.4).
+    assert installed == SNAP_REVISIONS[arch], (
+        f"{arch} unit runs revision {installed}, pinned {SNAP_REVISIONS[arch]}"
+    )
+
+
+def test_the_snap_is_held_against_auto_refresh(deployed: jubilant.Juju):
+    # GIVEN a converged unit
+    # WHEN snapd is asked about the snap's refresh hold
+    result = deployed.exec(
+        "snap info pihole-by-rajannpatel",
+        unit=f"{APP_NAME}/0",
+    )
+
+    # THEN it is held indefinitely — asserted on one line, because
+    # `hold: <a date>` plus the word "forever" elsewhere in the output
+    # would satisfy two independent substring checks. Without the hold,
+    # snapd's timer moves the pinned revision on its own schedule and
+    # every defence that depends on the revision (ADR-0010) is
+    # decoration.
+    holds = [line for line in result.stdout.splitlines() if line.strip().startswith("hold:")]
+    assert holds == ["hold:         forever"] or "forever" in holds[0], (
+        f"no indefinite hold in: {holds}"
+    )
 
 
 def test_dns_is_answered(deployed: jubilant.Juju):

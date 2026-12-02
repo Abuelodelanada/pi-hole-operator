@@ -956,6 +956,55 @@ def test_ntp_client_active_not_a_bool_is_none(
     assert workload.ntp_client_active() is None
 
 
+def test_misc_nice_reads_minus_999(
+    workload: pihole.Pihole,
+    snap_data: pathlib.Path,
+):
+    """misc_nice reads -999 from pihole.toml."""
+    # GIVEN a pihole.toml with misc.nice = -999
+    write_pihole_toml(snap_data, raw="[misc]\nnice = -999\n")
+
+    # WHEN the fact is read
+    # THEN it is -999
+    assert workload.misc_nice() == -999
+
+
+def test_misc_nice_reads_zero(
+    workload: pihole.Pihole,
+    snap_data: pathlib.Path,
+):
+    """misc_nice reads 0 from pihole.toml."""
+    # GIVEN a pihole.toml with misc.nice = 0
+    write_pihole_toml(snap_data, raw="[misc]\nnice = 0\n")
+
+    # WHEN the fact is read
+    # THEN it is 0
+    assert workload.misc_nice() == 0
+
+
+def test_misc_nice_absent_is_none(
+    workload: pihole.Pihole,
+):
+    """misc_nice returns None when the key is absent."""
+    # GIVEN a machine whose pihole.toml does not exist yet
+    # WHEN the fact is read
+    # THEN it is None — unreadable and unset are the same
+    assert workload.misc_nice() is None
+
+
+def test_misc_nice_not_an_int_is_none(
+    workload: pihole.Pihole,
+    snap_data: pathlib.Path,
+):
+    """misc_nice returns None when the value is not an int."""
+    # GIVEN a pihole.toml where misc.nice is a string
+    write_pihole_toml(snap_data, raw='[misc]\nnice = "not-a-number"\n')
+
+    # WHEN the fact is read
+    # THEN it is None — only int values are accepted
+    assert workload.misc_nice() is None
+
+
 def test_setting_the_password_uses_the_v6_command_and_never_snap_set(
     fake_snap: FakeSnap,
     snap_data: pathlib.Path,

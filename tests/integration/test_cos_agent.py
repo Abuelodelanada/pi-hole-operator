@@ -1,4 +1,4 @@
-"""Stage 5 integration tests: COS agent relation and host metrics.
+"""COS integration tests: the cos-agent relation and host metrics.
 
 The subordinate ``opentelemetry-collector`` publishes ``ubuntu@26.04``
 builds in channel ``0.130/stable``, but the channel's recommended
@@ -6,6 +6,8 @@ pointer for amd64 serves revision 449 (``ubuntu@22.04``), so a bare
 ``juju deploy`` fails subordinate base compatibility. The working
 invocation pins the per-architecture revision — the same shape as
 ``SNAP_REVISIONS`` (ADR-0010). See ADR-0008 §3.
+
+Carries Stage 5's acceptance (docs/roadmap.md).
 """
 
 import json

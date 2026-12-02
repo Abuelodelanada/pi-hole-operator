@@ -339,7 +339,7 @@ def charm_path() -> pathlib.Path:
 ```
 
 ```python
-# tests/integration/test_deploy.py
+# tests/integration/test_lifecycle.py
 def test_deploy_reaches_active(juju: jubilant.Juju, charm_path):
     # GIVEN a fresh machine model
     # WHEN the charm is deployed

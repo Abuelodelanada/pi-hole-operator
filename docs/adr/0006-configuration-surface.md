@@ -12,6 +12,7 @@
 **Amended:** 2026-09-22 — §2.9 gains the port-67 gate: `dhcp_port_blocked` stops an enable into an occupied 67/udp, with the exemption keyed on FTL owning the listener rather than on the config key alone.
 **Amended:** 2026-09-22 — §2.9 records the plug-retention decision: `network-control` + `firewall-control` stay connected after DHCP is disabled, because a connected plug is passive and re-enabling reconnects via drift.
 **Amended:** 2026-11-19 — §2.3 extends to the NTP *client*: `ntp.sync.active` becomes fixed intent `false`, with no config option. The host's own time sync owns the clock; in an LXD container the adjustment can never succeed, and on a VM it would compete with the host daemon.
+**Amended:** 2026-12-02 — §2.3 extends to `misc.nice`: fixed intent `-999` (niceness disabled), with no config option. In an LXD container FTL cannot raise its own priority even with `process-control` connected. With both the NTP client and niceness off, `time-control` and `process-control` are no longer requested.
 
 **Amended:** 2026-09-22 — §2.9 gains the bounded bind wait: `WaitForDhcpBind` after the enable PATCH closes the window in which a status collection would sample 67 free and Block on a self-clearing gate.
 **Related:** [ADR-0001: Charm Scope and Specification](0001-charm-scope-and-specification.md), [ADR-0004: FTL Configuration Mechanism](0004-ftl-configuration-mechanism.md), [ADR-0007: Admin Password Handling](0007-admin-password-handling.md), [ADR-0011: TLS Certificates for the Admin UI](0011-tls-certificates-for-the-admin-ui.md)
@@ -98,6 +99,18 @@ the plug makes it work, it would compete with the host's own daemon. Applied
 through the same `PATCH /api/config` path as every other key
 ([ADR-0004](0004-ftl-configuration-mechanism.md)), so no restart is involved.
 The README documents this divergence alongside the server's.
+
+**Extended 2026-12-02 — niceness joins them.** FTL raises its own priority to
+`misc.nice = -10` by default, which needs `CAP_SYS_NICE`. In an LXD container
+the kernel refuses it even with `process-control` connected, so FTL logs
+`Insufficient permissions to set process priority` on every start
+([snap-constraints §3](../snap-constraints.md)). The charm holds `misc.nice` at
+`-999`, FTL's value for "do not touch niceness", as **fixed intent with no config
+option** — the same shape as the NTP client. The cost is real but small: on a VM
+FTL loses a priority boost that matters only under CPU contention. Since neither
+the NTP client nor niceness is used any more, the charm stops requesting
+`time-control` and `process-control`. Units that already have them keep them
+connected, as with the DHCP plugs (§2.9): a connected plug is passive.
 
 ### 2.4 `upstream-dns` is a config option, and stays one
 

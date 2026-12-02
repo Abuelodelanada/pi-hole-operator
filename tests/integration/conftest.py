@@ -47,9 +47,16 @@ def app_name() -> str:
 
 @pytest.fixture(scope="module")
 def charm_path() -> pathlib.Path:
-    """Locate the packed charm, packed once outside the test run."""
+    """Locate the packed charm, packed once outside the test run.
+
+    In CI (``CI=true``), a missing ``CHARM_PATH`` fails the run instead
+    of skipping — a broken pack step would otherwise yield a suite of
+    skips that exits green. See ADR-0012 §4.4.
+    """
     path = os.environ.get("CHARM_PATH")
     if not path:
+        if os.environ.get("CI"):
+            pytest.fail("CHARM_PATH is not set; the pack step may have failed")
         pytest.skip("CHARM_PATH is not set; run `charmcraft pack` first")
     return pathlib.Path(path)
 

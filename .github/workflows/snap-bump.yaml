@@ -1,0 +1,347 @@
+# Automated snap revision bump, gated by the integration suite on both
+# architectures. See ADR-0012.
+#
+# Design:
+#   detect (daily + dispatch) → ritual (if Candidate) → pull-request →
+#   integration (matrix: amd64 + arm64) → merge (auto-merge on green).
+#
+# The schedule runs only when the repository variable
+# `vars.SNAP_BUMP_ENABLED == 'true'` (ADR-0012 §6: enabled after the
+# arm64 spike is answered). `workflow_dispatch` always runs and accepts
+# a `force_gate` boolean that runs the integration gate on current main
+# even with no candidate — this is how the §6 spike is answered.
+#
+# One-time prerequisites (ADR-0012 §4.6):
+#   1. A GitHub App installed on the repository with `contents: write`
+#      and `pull-requests: write`. Store its id as secret
+#      `SNAP_BUMP_APP_ID` and its private key as `SNAP_BUMP_APP_PRIVATE_KEY`.
+#   2. "Allow auto-merge" enabled in repository settings.
+#   3. Branch protection on `main` requiring the `ci.yaml` checks
+#      (`lint`, `static`, `unit`).
+#   4. Repository variable `SNAP_BUMP_ENABLED` set to `true` after the
+#      arm64 spike is answered.
+
+name: snap-bump
+
+on:
+  schedule:
+    - cron: '0 6 * * *'  # daily at 06:00 UTC
+  workflow_dispatch:
+    inputs:
+      force_gate:
+        description: 'Run the integration gate on current main even with no candidate'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  # false: never cancel an in-flight gate — the newer run re-runs
+  # detect, finds the bump branch already exists, and ends early.
+  cancel-in-progress: false
+
+jobs:
+  detect:
+    name: detect
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Scheduled runs only when enabled; dispatch always runs.
+    if: |
+      github.event_name == 'workflow_dispatch' ||
+      vars.SNAP_BUMP_ENABLED == 'true'
+    outputs:
+      outcome: ${{ steps.detect.outputs.outcome }}
+      reason: ${{ steps.detect.outputs.reason }}
+      amd64_revision: ${{ steps.detect.outputs.amd64_revision }}
+      arm64_revision: ${{ steps.detect.outputs.arm64_revision }}
+      amd64_version: ${{ steps.detect.outputs.amd64_version }}
+      arm64_version: ${{ steps.detect.outputs.arm64_version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+      - name: Detect
+        id: detect
+        run: uv run --no-project --with pyyaml --python 3.14 python .github/scripts/snap_bump.py detect
+
+  ritual:
+    name: ritual
+    needs: detect
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: needs.detect.outputs.outcome == 'candidate'
+    outputs:
+      ritual: ${{ steps.ritual.outputs.ritual }}
+      ritual_error: ${{ steps.ritual.outputs.ritual_error }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+      - name: Install unsquashfs
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq squashfs-tools
+      - name: Ritual
+        id: ritual
+        env:
+          CANDIDATE_AMD64_REVISION: ${{ needs.detect.outputs.amd64_revision }}
+          CANDIDATE_ARM64_REVISION: ${{ needs.detect.outputs.arm64_revision }}
+        run: uv run --no-project --with pyyaml --python 3.14 python .github/scripts/snap_bump.py ritual
+
+  pull-request:
+    name: pull-request
+    needs: [detect, ritual]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: |
+      always() &&
+      (needs.detect.result == 'success') &&
+      (
+        (needs.detect.outputs.outcome == 'candidate' && needs.ritual.result == 'success' && needs.ritual.outputs.ritual == 'passed') ||
+        needs.detect.outputs.outcome == 'needs-review'
+      )
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Generate App token
+        id: app-token
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349  # v2.2.2
+        with:
+          app-id: ${{ secrets.SNAP_BUMP_APP_ID }}
+          private-key: ${{ secrets.SNAP_BUMP_APP_PRIVATE_KEY }}
+
+      - name: Authenticate git as the App
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        # git does not read GH_TOKEN; this registers the App token in
+        # git's credential helper so `git push` works. It must be the
+        # App token: a GITHUB_TOKEN push would trigger no workflows
+        # (ADR-0012 §1).
+        run: gh auth setup-git
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+
+      - name: Apply bump
+        if: needs.detect.outputs.outcome == 'candidate'
+        env:
+          CANDIDATE_AMD64_REVISION: ${{ needs.detect.outputs.amd64_revision }}
+          CANDIDATE_ARM64_REVISION: ${{ needs.detect.outputs.arm64_revision }}
+        run: uv run --no-project --with pyyaml --python 3.14 python .github/scripts/snap_bump.py apply
+
+      - name: Close superseded snap-bump PRs
+        if: needs.detect.outputs.outcome == 'candidate'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          branch="snap-bump/${{ needs.detect.outputs.amd64_revision }}-${{ needs.detect.outputs.arm64_revision }}"
+          # Close any older open PRs labelled snap-bump that are not this branch.
+          gh pr list --label snap-bump --state open --json number,headRefName \
+            | python3 -c "
+          import sys, json
+          for pr in json.load(sys.stdin):
+              if pr['headRefName'] != '${branch}':
+                  print(f'Closing superseded PR #{pr[\"number\"]} ({pr[\"headRefName\"]})')
+          " | while read -r line; do
+            number=$(echo "$line" | grep -oP '#\K\d+')
+            if [ -n "$number" ]; then
+              gh pr close "$number" --comment "Superseded by a newer snap-bump PR."
+            fi
+          done
+
+      - name: Create or update PR (candidate)
+        if: needs.detect.outputs.outcome == 'candidate'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          branch="snap-bump/${{ needs.detect.outputs.amd64_revision }}-${{ needs.detect.outputs.arm64_revision }}"
+          amd64_rev="${{ needs.detect.outputs.amd64_revision }}"
+          arm64_rev="${{ needs.detect.outputs.arm64_revision }}"
+          amd64_ver="${{ needs.detect.outputs.amd64_version }}"
+          arm64_ver="${{ needs.detect.outputs.arm64_version }}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          # Check if the branch already exists (idempotent).
+          if git ls-remote --exit-code --heads origin "$branch"; then
+            echo "Branch $branch already exists; exiting."
+            exit 0
+          fi
+
+          git checkout -b "$branch"
+          git add src/pihole_state.py
+          git commit -m "bump snap revisions to amd64=${amd64_rev}, arm64=${arm64_rev}"
+          git push origin "$branch"
+
+          gh pr create \
+            --base main \
+            --head "$branch" \
+            --title "snap: bump revisions to amd64=${amd64_rev}, arm64=${arm64_rev}" \
+            --body "$(cat <<EOF
+          Automated snap revision bump.
+
+          | Architecture | Revision | Version |
+          |-------------|----------|---------|
+          | amd64       | ${amd64_rev} | ${amd64_ver} |
+          | arm64       | ${arm64_rev} | ${arm64_ver} |
+
+          Ritual checks: version parity, bin/ identical across architectures, logs content slot present.
+
+          See [ADR-0012](docs/adr/0012-automated-snap-revision-bump.md).
+          EOF
+          )" \
+            --label snap-bump
+
+      - name: Create PR (needs-review)
+        if: needs.detect.outputs.outcome == 'needs-review'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          reason="${{ needs.detect.outputs.reason }}"
+          branch="snap-bump/needs-review-$(date +%Y%m%d-%H%M%S)"
+          # Check if a needs-review PR is already open.
+          if gh pr list --label needs-review --state open --json number -q '.[0].number' | grep -q .; then
+            echo "A needs-review PR is already open; skipping."
+            exit 0
+          fi
+          git checkout -b "$branch"
+          git commit --allow-empty -m "snap: revision bump needs review"
+          git push origin "$branch"
+          gh pr create \
+            --base main \
+            --head "$branch" \
+            --title "snap: revision bump needs review" \
+            --body "$(cat <<EOF
+          A snap revision bump was detected but requires manual review.
+
+          **Reason:** ${reason}
+
+          See [ADR-0012](docs/adr/0012-automated-snap-revision-bump.md).
+          EOF
+          )" \
+            --label snap-bump \
+            --label needs-review
+
+      - name: Fail on needs-review
+        if: needs.detect.outputs.outcome == 'needs-review'
+        run: |
+          echo "::error::Snap bump requires manual review: ${{ needs.detect.outputs.reason }}"
+          exit 1
+
+  integration:
+    name: integration (${{ matrix.arch }})
+    needs: [detect, ritual, pull-request]
+    # Run for a candidate that passed ritual, OR on force_gate dispatch
+    # when the outcome is not a candidate (spike mode — §6).
+    if: |
+      always() &&
+      needs.detect.result == 'success' &&
+      (
+        (needs.detect.outputs.outcome == 'candidate' && needs.ritual.result == 'success' && needs.ritual.outputs.ritual == 'passed' && needs.pull-request.result == 'success') ||
+        (github.event_name == 'workflow_dispatch' && inputs.force_gate && needs.detect.outputs.outcome != 'candidate')
+      )
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          # On the candidate path, check out the bump branch.
+          # On force_gate, check out the triggering ref (main).
+          ref: |
+            ${{
+              needs.detect.outputs.outcome == 'candidate' &&
+              format('snap-bump/{0}-{1}', needs.detect.outputs.amd64_revision, needs.detect.outputs.arm64_revision) ||
+              github.ref
+            }}
+
+      - name: Install concierge
+        run: sudo snap install --classic concierge
+
+      - name: Prepare machine model
+        timeout-minutes: 90
+        run: sudo concierge prepare -p machine
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+      - run: uv python install 3.14
+      - run: uv tool install tox
+
+      - name: Pack charm
+        run: charmcraft pack --verbose --platform ${{ matrix.arch }}
+
+      - name: Set CHARM_PATH
+        run: |
+          charm_file=$(ls *.charm 2>/dev/null | head -1)
+          if [ -z "$charm_file" ]; then
+            echo "No .charm file found after pack" >&2
+            exit 1
+          fi
+          echo "CHARM_PATH=$(realpath "$charm_file")" >> "$GITHUB_ENV"
+
+      - name: Run integration tests
+        run: tox -e integration
+
+  merge:
+    name: merge
+    needs: [detect, ritual, pull-request, integration]
+    if: |
+      always() &&
+      needs.detect.result == 'success' &&
+      needs.detect.outputs.outcome == 'candidate' &&
+      needs.ritual.result == 'success' &&
+      needs.ritual.outputs.ritual == 'passed' &&
+      needs.pull-request.result == 'success' &&
+      needs.integration.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Generate App token
+        id: app-token
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349  # v2.2.2
+        with:
+          app-id: ${{ secrets.SNAP_BUMP_APP_ID }}
+          private-key: ${{ secrets.SNAP_BUMP_APP_PRIVATE_KEY }}
+
+      - name: Post integration run URL on PR
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          branch="snap-bump/${{ needs.detect.outputs.amd64_revision }}-${{ needs.detect.outputs.arm64_revision }}"
+          pr_number=$(gh pr list --head "$branch" --state open --json number -q '.[0].number')
+          if [ -n "$pr_number" ]; then
+            gh pr comment "$pr_number" --body "Integration suite passed on both architectures: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          fi
+
+      - name: Enable auto-merge
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          branch="snap-bump/${{ needs.detect.outputs.amd64_revision }}-${{ needs.detect.outputs.arm64_revision }}"
+          pr_number=$(gh pr list --head "$branch" --state open --json number -q '.[0].number')
+          if [ -n "$pr_number" ]; then
+            gh pr merge "$pr_number" --auto --squash
+          fi

@@ -38,7 +38,11 @@ prove in a container.
 **Amended:** 2026-10-04 — §2.7's tree is illustrative and the tests half has grown
 past it: `test_ftl_api.py`, `test_pihole_config.py`,
 `test_filterwarnings_guard.py`, and `test_stage{1,2,3,5,7}.py` all exist.
-**Related:** [ADR-0001: Charm Scope and Specification](0001-charm-scope-and-specification.md), [ADR-0003: Reconciler and Functional Core](0003-reconciler-and-functional-core.md), [ADR-0009: Split the FTL API client out of `Pihole`](0009-ftl-api-client-module.md)
+**Amended:** 2026-12-02 — the integration tests are renamed by concern
+(`test_lifecycle.py`, `test_config.py`, `test_actions_and_diagnostics.py`,
+`test_cos_agent.py`, `test_dhcp.py`, `test_tls.py`); the names in §2.7's tree
+and in the Amended lines above are the record of their day.
+**Related:** [ADR-0001: Charm Scope and Specification](0001-charm-scope-and-specification.md), [ADR-0003: Reconciler and Functional Core](0003-reconciler-and-functional-core.md), [ADR-0009: Split the FTL API client out of `Pihole`](0009-ftl-api-client-module.md), [ADR-0012: Automated Snap Revision Bump](0012-automated-snap-revision-bump.md)
 
 ---
 

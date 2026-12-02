@@ -44,8 +44,9 @@ Consequences for the charm:
 - **There is no version line to pin.** `--channel` buys you nothing beyond
   stable/edge. Reproducibility requires pinning `--revision`, which then never
   gets security updates automatically. Surface this trade-off explicitly.
-- **The charm pins store revisions per architecture** (ADR-0010):
-  `SNAP_REVISIONS = {"amd64": "1417", "arm64": "1415"}`. This skill records
+- **The charm pins store revisions per architecture** (ADR-0010): the map is
+  `SNAP_REVISIONS` in `src/pihole_state.py`, bumped automatically
+  (ADR-0012) — read it there, never copy the numbers here. This skill records
   snap *behaviour*, which revision pins do not change.
 - The snap is explicitly **unofficial**: *"The Pi-hole project maintainers do not
   yet support snap-based installations"*.
@@ -104,7 +105,12 @@ Verified empirically: without `time-control`, `process-control`, and
 `system-observe`, `FTL.log` emits `CAP_SYS_TIME required`, `CAP_SYS_NICE
 required`, and `Could not fopen("/proc/<pid>/comm")` warnings, plus AppArmor
 `DENIED` lines in `dmesg`. Connecting those three and restarting makes all of
-them disappear.
+them disappear — **on a VM**. In an LXD container `process-control` does not
+deliver `CAP_SYS_NICE` (re-verified 2026-12-02), and `dmesg` is not readable
+from the unit at all. The charm therefore holds `misc.nice = -999` and
+`ntp.sync.active = false`, and does not request `time-control` or
+`process-control` (ADR-0006 §2.3). `UNCONDITIONAL_PLUGS` in
+`src/pihole_state.py` is the list it does request.
 
 `snap connect` is idempotent — reconnecting an already-connected plug is a no-op,
 so it is safe to run on every reconcile:
@@ -115,8 +121,6 @@ snap connect pihole-by-rajannpatel:firewall-control
 snap connect pihole-by-rajannpatel:system-observe
 snap connect pihole-by-rajannpatel:hardware-observe
 snap connect pihole-by-rajannpatel:mount-observe
-snap connect pihole-by-rajannpatel:process-control
-snap connect pihole-by-rajannpatel:time-control
 ```
 
 ## Configuration: `snap set`

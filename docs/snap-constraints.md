@@ -188,6 +188,19 @@ permissions"*. The charm therefore holds `ntp.sync.active` at `false`
 `snap connect` is **idempotent** — reconnecting a connected plug is a no-op, so
 it is safe on every reconcile.
 
+**`process-control` does not deliver `CAP_SYS_NICE` in an LXD container.** The
+"connecting them clears it" result above was observed on VMs. In a Juju-created
+26.04 container, FTL keeps logging `Insufficient permissions to set process
+priority to -10 (CAP_SYS_NICE required)` on every start with the plug connected.
+First seen 2026-09-23; re-verified live 2026-12-02 on a deployed unit. The charm
+therefore holds `misc.nice` at `-999` and no longer requests `process-control` or
+`time-control` (ADR-0006 §2.3, amended 2026-12-02).
+
+`dmesg` is not readable inside an unprivileged container (`read kernel buffer
+failed: Operation not permitted`, verified 2026-12-02), so AppArmor denials
+cannot be observed from the unit there. A check that pipes `dmesg` through
+`|| true` passes without reading anything.
+
 The snap's own security docs warn: *"Store auto-connection policy and local
 `--dangerous` installs can produce different interface states."* So read
 `snap connections` back rather than assuming.
