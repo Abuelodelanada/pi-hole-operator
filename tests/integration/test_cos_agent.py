@@ -12,6 +12,7 @@ Carries Stage 5's acceptance (docs/roadmap.md).
 
 import json
 import platform
+from collections.abc import Callable
 from typing import Any, cast
 
 import jubilant
@@ -79,6 +80,22 @@ def pihole_settled(status: jubilant.Status) -> bool:
     return jubilant.all_agents_idle(status, APP_NAME)
 
 
+def wait_or_dump(juju: jubilant.Juju, ready: Callable[[jubilant.Status], bool]) -> None:
+    """Wait for ``ready``, dumping the model log if it times out.
+
+    A subordinate's hook error dies with the model at teardown, so a
+    bare ``TimeoutError`` leaves nothing to diagnose from — the otelcol
+    install failure of 2026-12-02 was invisible for exactly this
+    reason. The dump goes to captured stdout, which pytest prints in
+    the failure report.
+    """
+    try:
+        juju.wait(ready, timeout=DEPLOY_TIMEOUT)
+    except TimeoutError:
+        print(juju.cli("debug-log", "--replay", "--no-tail"), flush=True)
+        raise
+
+
 def settled(status: jubilant.Status) -> bool:
     """Both the workload and the agent are done.
 
@@ -134,7 +151,7 @@ def test_cos_agent_integrates_and_publishes(deployed: jubilant.Juju) -> None:
 
     # WHEN the cos-agent relation is formed, both endpoints named
     deployed.integrate(f"{APP_NAME}:{COS_AGENT}", f"{OTELCOL}:{COS_AGENT}")
-    deployed.wait(settled, timeout=DEPLOY_TIMEOUT)
+    wait_or_dump(deployed, settled)
 
     # THEN the charm stays Active
     status = deployed.status()
@@ -330,7 +347,7 @@ def test_charm_stays_active_with_relation_removed(deployed: jubilant.Juju) -> No
     # pihole-only: removing the relation destroys the subordinate (it
     # loses its last relation), so a model-wide settle never matches.
     deployed.remove_relation(f"{APP_NAME}:{COS_AGENT}", f"{OTELCOL}:{COS_AGENT}")
-    deployed.wait(pihole_settled, timeout=DEPLOY_TIMEOUT)
+    wait_or_dump(deployed, pihole_settled)
 
     # THEN the charm is still Active — the relation was optional
     status = deployed.status()
