@@ -14,6 +14,7 @@ import pytest
 
 from pihole_state import (
     API_READY_TIMEOUT,
+    EXPORTER_SNAP_REVISIONS,
     FTL_DEFAULT_TLS_CERT,
     SNAP_NAME,
     SNAP_REVISIONS,
@@ -24,10 +25,14 @@ from pihole_state import (
     AdminPasswordState,
     APIFacts,
     AwaitAPI,
+    AwaitExporterMetrics,
     Blocked,
     ConnectPlugs,
     DhcpPool,
+    ExporterAbsent,
+    ExporterPresent,
     HoldSnapRefresh,
+    InstallExporterSnap,
     InstallSnap,
     Maintenance,
     Noop,
@@ -38,10 +43,13 @@ from pihole_state import (
     PiholeIntent,
     PiholeOutcome,
     ReleasePort53,
+    RemoveExporterDropIn,
+    RemoveExporterSnap,
     RemoveGravityTimer,
     RemoveTLSCertificate,
     Report,
     ReportThenDiagnose,
+    RestartExporter,
     RestartFTL,
     ServiceStatus,
     SetAdminPassword,
@@ -52,12 +60,14 @@ from pihole_state import (
     SnapCheckOk,
     SnapCheckRuntimeError,
     SnapPresent,
+    StartExporter,
     StartFTL,
     TLSOff,
     TLSPending,
     TLSReady,
     VerifyServedTLS,
     WaitForDhcpBind,
+    WriteExporterDropIn,
     WriteGravityTimer,
     WriteTLSCertificate,
     assemble_tls_pem,
@@ -66,6 +76,8 @@ from pihole_state import (
     dhcp_port_blocked_reason,
     dhcp_unservable,
     dhcp_unservable_reason,
+    expected_exporter_drop_in,
+    exporter_revision_for,
     fetch,
     in_pool_subnet,
     open_ports,
@@ -149,6 +161,11 @@ class FactsStub:
     machine_addrs: frozenset[str] | None = frozenset()
     tls_path: str | None = None
     tls_digest: str | None = None
+    exporter_rev: str | None = None
+    exporter_pinned: str | None = None
+    exporter_active_value: bool = False
+    exporter_metrics: bool = False
+    exporter_drop_in_ok: bool = True
     reads: list[str] = dataclasses.field(default_factory=list[str])
     passwords_offered: list[str] = dataclasses.field(default_factory=list[str])
 
@@ -262,6 +279,31 @@ class FactsStub:
         """Report the SHA-256 digest of the charm PEM file."""
         self.reads.append("tls_charm_pem_digest")
         return self.tls_digest
+
+    def exporter_revision(self) -> str | None:
+        """Report the installed exporter revision."""
+        self.reads.append("exporter_revision")
+        return self.exporter_rev
+
+    def exporter_pinned_revision(self) -> str | None:
+        """Report the pinned exporter revision."""
+        self.reads.append("exporter_pinned_revision")
+        return self.exporter_pinned
+
+    def exporter_active(self) -> bool:
+        """Report whether the exporter daemon is running."""
+        self.reads.append("exporter_active")
+        return self.exporter_active_value
+
+    def exporter_metrics_ready(self) -> bool:
+        """Report whether /metrics answers."""
+        self.reads.append("exporter_metrics_ready")
+        return self.exporter_metrics
+
+    def exporter_drop_in_matches(self, expected: str) -> bool:
+        """Report whether the on-disk drop-in matches."""
+        self.reads.append("exporter_drop_in_matches")
+        return self.exporter_drop_in_ok
 
 
 def test_absent_snap_yields_the_whole_ordered_install_sequence():
@@ -492,6 +534,9 @@ def test_fetch_reads_every_fact_exactly_once():
 
     # AND each fact was read once: fetch is the single read path, and a
     # second read of the same fact would mean two sources of truth
+    # exporter_revision is always read; the other exporter facts are
+    # only called when the exporter is installed (revision is not
+    # None). The default FactsStub has no exporter installed.
     assert sorted(facts.reads) == [
         "api_facts",
         "blocking_enabled",
@@ -499,6 +544,7 @@ def test_fetch_reads_every_fact_exactly_once():
         "dhcp_active",
         "dhcp_pool",
         "dnssec_enabled",
+        "exporter_revision",
         "ftl_status",
         "gravity_schedule",
         "installed_revision",
@@ -2000,3 +2046,364 @@ def _index_of(outcome_type: type[PiholeOutcome], outcomes: Sequence[PiholeOutcom
         if isinstance(o, outcome_type):
             return i
     return None
+
+
+# -- Stage 6: exporter. See ADR-0008 §2.2. -----------------------------
+
+EXPORTER_REV = EXPORTER_SNAP_REVISIONS["amd64"]
+
+
+def test_exporter_not_needed_yields_no_exporter_steps():
+    """Exporter not needed → no exporter outcomes."""
+    # GIVEN a converged machine with exporter_needed=False
+    state = converged()
+    intent = PiholeIntent(admin_password=PASSWORD, exporter_needed=False)
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN no exporter outcomes are emitted
+    exporter_types = frozenset(
+        {
+            InstallExporterSnap,
+            RemoveExporterSnap,
+            WriteExporterDropIn,
+            RemoveExporterDropIn,
+            StartExporter,
+            RestartExporter,
+            AwaitExporterMetrics,
+        }
+    )
+    for o in outcomes:
+        assert not any(isinstance(o, t) for t in exporter_types)
+
+
+def test_exporter_not_needed_removes_installed_exporter():
+    """Exporter installed but not needed → remove it."""
+    # GIVEN a machine with the exporter installed and running
+    state = converged(
+        exporter=ExporterPresent(
+            revision=EXPORTER_REV,
+            pinned_revision=EXPORTER_REV,
+            active=True,
+            metrics_ready=True,
+        )
+    )
+    intent = PiholeIntent(admin_password=PASSWORD, exporter_needed=False)
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN the exporter is removed
+    assert RemoveExporterSnap() in outcomes
+    assert RemoveExporterDropIn() in outcomes
+
+
+def test_exporter_needed_but_absent_bootstraps():
+    """Exporter needed but absent → full install sequence."""
+    # GIVEN a machine with no exporter installed
+    state = converged()
+    intent = PiholeIntent(admin_password=PASSWORD, exporter_needed=True)
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN the full install sequence is emitted in order
+    kinds = [type(o) for o in outcomes]
+    install_idx = kinds.index(InstallExporterSnap)
+    write_idx = kinds.index(WriteExporterDropIn)
+    start_idx = kinds.index(StartExporter)
+    await_idx = kinds.index(AwaitExporterMetrics)
+    assert install_idx < write_idx < start_idx < await_idx
+
+
+def test_exporter_needed_ftl_not_active_skips():
+    """Exporter needed but FTL not active → no exporter steps.
+
+    The exporter connects to the Pi-hole API, so it cannot start
+    before FTL is serving.
+    """
+    # GIVEN a machine with FTL down
+    state = converged(ftl_enabled=False, ftl_active=False, api_ready=False)
+    intent = PiholeIntent(admin_password=PASSWORD, exporter_needed=True)
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN no exporter outcomes are emitted
+    assert InstallExporterSnap() not in outcomes
+    assert StartExporter() not in outcomes
+
+
+def test_exporter_installed_but_not_active_starts():
+    """Exporter installed but daemon not active → rewrite + start."""
+    # GIVEN a machine with the exporter installed but daemon not running
+    state = converged(
+        exporter=ExporterPresent(
+            revision=EXPORTER_REV,
+            pinned_revision=EXPORTER_REV,
+            active=False,
+            metrics_ready=False,
+        )
+    )
+    intent = PiholeIntent(admin_password=PASSWORD, exporter_needed=True)
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN the drop-in is written and the daemon started
+    assert WriteExporterDropIn(password=PASSWORD) in outcomes
+    assert StartExporter() in outcomes
+    assert AwaitExporterMetrics() in outcomes
+
+
+def test_exporter_active_but_metrics_not_ready_awaits():
+    """Daemon running but metrics not ready → await only."""
+    # GIVEN a machine with the exporter running but /metrics not serving
+    state = converged(
+        exporter=ExporterPresent(
+            revision=EXPORTER_REV,
+            pinned_revision=EXPORTER_REV,
+            active=True,
+            metrics_ready=False,
+        )
+    )
+    intent = PiholeIntent(admin_password=PASSWORD, exporter_needed=True)
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN the drop-in is written and AwaitExporterMetrics is emitted
+    assert WriteExporterDropIn(password=PASSWORD) in outcomes
+    assert AwaitExporterMetrics() in outcomes
+    assert StartExporter() not in outcomes
+
+
+def test_exporter_converged_always_emits_drop_in():
+    """Converged exporter always emits WriteExporterDropIn.
+
+    On every reconcile while the exporter is running, the drop-in is
+    rewritten — the workload module's write_drop_in is idempotent, so
+    only a password rotation actually changes the file. When the
+    drop-in matches, no restart is needed (B1).
+    """
+    # GIVEN a fully converged exporter with drop-in matching
+    state = converged(
+        exporter=ExporterPresent(
+            revision=EXPORTER_REV,
+            pinned_revision=EXPORTER_REV,
+            active=True,
+            metrics_ready=True,
+            drop_in_matches=True,
+        )
+    )
+    intent = PiholeIntent(admin_password=PASSWORD, exporter_needed=True)
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN the drop-in is emitted (idempotent), but no
+    # install/start/restart/await
+    assert WriteExporterDropIn(password=PASSWORD) in outcomes
+    assert InstallExporterSnap() not in outcomes
+    assert StartExporter() not in outcomes
+    assert RestartExporter() not in outcomes
+    assert AwaitExporterMetrics() not in outcomes
+
+
+def test_fetch_reads_exporter_facts_when_installed():
+    """When the exporter is installed, all exporter facts are read."""
+    # GIVEN a machine with the exporter installed
+    facts = FactsStub(
+        exporter_rev=EXPORTER_REV,
+        exporter_pinned=EXPORTER_REV,
+        exporter_active_value=True,
+        exporter_metrics=True,
+    )
+
+    # WHEN the world is read
+    state = fetch(facts, PASSWORD)
+
+    # THEN the exporter state is Present with all facts read
+    assert state == converged(
+        exporter=ExporterPresent(
+            revision=EXPORTER_REV,
+            pinned_revision=EXPORTER_REV,
+            active=True,
+            metrics_ready=True,
+            drop_in_matches=True,
+        )
+    )
+    for fact in (
+        "exporter_active",
+        "exporter_drop_in_matches",
+        "exporter_metrics_ready",
+        "exporter_pinned_revision",
+        "exporter_revision",
+    ):
+        assert fact in facts.reads
+
+
+def test_fetch_reads_exporter_absent():
+    """When the exporter is absent, only revision is read."""
+    # GIVEN a machine with no exporter
+    facts = FactsStub(exporter_rev=None)
+
+    # WHEN the world is read
+    state = fetch(facts, PASSWORD)
+
+    # THEN the exporter state is Absent, and only revision was probed
+    assert state == converged(exporter=ExporterAbsent())
+    assert "exporter_revision" in facts.reads
+    assert "exporter_active" not in facts.reads
+    assert "exporter_metrics_ready" not in facts.reads
+    assert "exporter_pinned_revision" not in facts.reads
+    assert "exporter_drop_in_matches" not in facts.reads
+
+
+def test_exporter_revision_is_pinned_per_architecture():
+    """The exporter revision map mirrors the Pi-hole snap's."""
+    assert exporter_revision_for("x86_64") == EXPORTER_SNAP_REVISIONS["amd64"]
+    assert exporter_revision_for("aarch64") == EXPORTER_SNAP_REVISIONS["arm64"]
+    assert exporter_revision_for("armv7l") is None
+
+
+# -- B1: rotation restart regression. ----------------------------------
+
+
+def test_drop_in_drift_triggers_restart():
+    """When the drop-in drifted after a password rotation, a restart.
+
+    This is the B1 fix: the old code emitted only WriteExporterDropIn,
+    which left the daemon serving with the stale password because the
+    Environment= drop-in is read at process start. Now the pure core
+    detects drift via ``drop_in_matches`` and emits a restart.
+    """
+    # GIVEN a converged exporter whose drop-in no longer matches
+    state = converged(
+        exporter=ExporterPresent(
+            revision=EXPORTER_REV,
+            pinned_revision=EXPORTER_REV,
+            active=True,
+            metrics_ready=True,
+            drop_in_matches=False,  # password was rotated
+        )
+    )
+    intent = PiholeIntent(admin_password=PASSWORD, exporter_needed=True)
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN the drop-in is rewritten AND the daemon is restarted
+    assert WriteExporterDropIn(password=PASSWORD) in outcomes
+    assert RestartExporter() in outcomes
+    assert AwaitExporterMetrics() in outcomes
+    assert StartExporter() not in outcomes  # not a cold start
+
+
+# -- S4: exporter revision drift. -------------------------------------
+
+
+def test_exporter_revision_drift_reinstalls():
+    """A mismatched revision emits InstallExporterSnap (S4).
+
+    ADR-0010 applies to every snap the charm owns. When the installed
+    revision drifts from the pinned one, the exporter must be
+    re-pinned just like the Pi-hole snap.
+    """
+    # GIVEN an exporter at the wrong revision
+    state = converged(
+        exporter=ExporterPresent(
+            revision="999",  # wrong revision
+            pinned_revision=EXPORTER_REV,
+            active=True,
+            metrics_ready=True,
+        )
+    )
+    intent = PiholeIntent(admin_password=PASSWORD, exporter_needed=True)
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN a re-install is triggered
+    assert InstallExporterSnap() in outcomes
+
+
+def test_exporter_revision_matches_no_reinstall():
+    """A matching revision emits no install."""
+    # GIVEN the exporter at the correct revision
+    state = converged(
+        exporter=ExporterPresent(
+            revision=EXPORTER_REV,
+            pinned_revision=EXPORTER_REV,
+            active=True,
+            metrics_ready=True,
+        )
+    )
+    intent = PiholeIntent(admin_password=PASSWORD, exporter_needed=True)
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN no re-install is triggered
+    assert InstallExporterSnap() not in outcomes
+
+
+def test_exporter_no_pinned_revision_no_drift():
+    """An unpinned architecture is not mistaken for revision drift."""
+    # GIVEN an exporter whose architecture has no pin
+    state = converged(
+        exporter=ExporterPresent(
+            revision="7",
+            pinned_revision=None,
+            active=True,
+            metrics_ready=True,
+        )
+    )
+    intent = PiholeIntent(admin_password=PASSWORD, exporter_needed=True)
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN no re-install: None means "not pinned", not "wrong"
+    assert InstallExporterSnap() not in outcomes
+
+
+# -- S9d: drop-in drift + not active → start, not restart. ------------
+
+
+def test_drop_in_drift_and_not_active_starts_not_restarts():
+    """Drop-in drifted but daemon not active → StartExporter.
+
+    When the exporter is down, there is no running process to restart.
+    A cold start is correct; the new drop-in will be read on launch.
+    """
+    # GIVEN an inactive exporter with a drifted drop-in
+    state = converged(
+        exporter=ExporterPresent(
+            revision=EXPORTER_REV,
+            pinned_revision=EXPORTER_REV,
+            active=False,
+            metrics_ready=False,
+            drop_in_matches=False,
+        )
+    )
+    intent = PiholeIntent(admin_password=PASSWORD, exporter_needed=True)
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN a cold start is emitted, not a restart
+    assert StartExporter() in outcomes
+    assert RestartExporter() not in outcomes
+
+
+# -- expected_exporter_drop_in helper. ---------------------------------
+
+
+def test_expected_exporter_drop_in_includes_password():
+    """The expected content carries the password as PIHOLE_PASSWORD."""
+    content = expected_exporter_drop_in("my-secret")
+    assert "PIHOLE_PASSWORD=my-secret" in content
+    assert "[Service]" in content
+    assert "PIHOLE_HOSTNAME=127.0.0.1" in content

@@ -18,6 +18,7 @@ from charms.grafana_agent.v0.cos_agent import (  # pyright: ignore[reportMissing
 
 import pihole
 import pihole_config
+import pihole_exporter
 import pihole_state
 import resolved
 
@@ -29,15 +30,16 @@ ADMIN_PASSWORD_LABEL = "pihole-admin-password"
 ADMIN_PASSWORD_FIELD = "password"
 ADMIN_PASSWORD_BYTES = 24
 
-WORKLOAD_ERRORS = (pihole.PiholeError, resolved.ResolvedError)
+WORKLOAD_ERRORS = (pihole.PiholeError, resolved.ResolvedError, pihole_exporter.PiholeExporterError)
 """Failures a human can act on, rather than bugs in our own code."""
 
 CERTIFICATES_RELATION = "certificates"
-"""The requires endpoint declared in charmcraft.yaml. A declaration,
-not a derivation: nothing can hand the name to Python — ops keys
-`model.relations`, `on[...]` and bindings by it, and the requirer
-takes it as an argument — so this constant is the one place the code
-repeats it. See ADR-0011 §4.1."""
+"""The requires endpoint declared in charmcraft.yaml.
+See ADR-0011 §4.1."""
+
+COS_AGENT_RELATION = "cos-agent"
+"""The provides endpoint declared in charmcraft.yaml.
+See ADR-0008 §2.3."""
 
 
 class PiholeCharm(ops.CharmBase):
@@ -46,7 +48,8 @@ class PiholeCharm(ops.CharmBase):
     def __init__(self, framework: ops.Framework) -> None:
         super().__init__(framework)
 
-        self._pihole = pihole.Pihole()
+        self._exporter = pihole_exporter.PiholeExporter()
+        self._pihole = pihole.Pihole(exporter=self._exporter)
 
         # Push-status channel: lives for one hook, not cross-hook
         # state. See ADR-0005 section 2.4.
@@ -54,8 +57,9 @@ class PiholeCharm(ops.CharmBase):
 
         self._cos_agent = COSAgentProvider(
             self,
-            relation_name="cos-agent",
+            relation_name=COS_AGENT_RELATION,
             log_slots=[f"{pihole_state.SNAP_NAME}:logs"],
+            metrics_endpoints=[{"path": "/metrics", "port": pihole_state.EXPORTER_SCRAPE_PORT}],
             refresh_events=[self.on.config_changed, self.on.upgrade_charm],
         )
 
@@ -84,6 +88,10 @@ class PiholeCharm(ops.CharmBase):
             self.on[CERTIFICATES_RELATION].relation_broken,
             self._tls.on.certificate_available,
             self._tls.on.certificate_denied,
+            self.on[COS_AGENT_RELATION].relation_joined,
+            self.on[COS_AGENT_RELATION].relation_changed,
+            self.on[COS_AGENT_RELATION].relation_broken,
+            self.on[COS_AGENT_RELATION].relation_departed,
         ):
             framework.observe(event, self._reconcile)
 
@@ -120,6 +128,7 @@ class PiholeCharm(ops.CharmBase):
                 config=config,
                 secrets=self._ensure_password(),
                 relations=self._tls_intent(),
+                exporter_needed=bool(self.model.relations.get(COS_AGENT_RELATION)),
             ):
                 case pihole_state.NoIntentYet():
                     logger.info("no admin password available yet; waiting for the leader")
@@ -180,6 +189,20 @@ class PiholeCharm(ops.CharmBase):
                 self._pihole.remove_tls_certificate()
             case pihole_state.VerifyServedTLS(timeout=timeout):
                 self._pihole.verify_served_tls(timeout)
+            case pihole_state.InstallExporterSnap():
+                self._exporter.install()
+            case pihole_state.RemoveExporterSnap():
+                self._exporter.remove()
+            case pihole_state.WriteExporterDropIn(password=password):
+                self._exporter.write_drop_in(password=password)
+            case pihole_state.RemoveExporterDropIn():
+                self._exporter.remove_drop_in()
+            case pihole_state.StartExporter():
+                self._exporter.start()
+            case pihole_state.RestartExporter():
+                self._exporter.restart()
+            case pihole_state.AwaitExporterMetrics(timeout=timeout):
+                self._exporter.await_metrics(timeout)
             case pihole_state.Noop():
                 logger.debug("converged: nothing to do.")
             case _ as unreachable:
@@ -215,6 +238,7 @@ class PiholeCharm(ops.CharmBase):
             config=config,
             secrets=self._read_password(),
             relations=self._tls_intent(),
+            exporter_needed=bool(self.model.relations.get(COS_AGENT_RELATION)),
         ):
             case pihole_state.NoIntentYet():
                 report = pihole_state.status_without_intent(self._reconcile_failure)
@@ -250,9 +274,27 @@ class PiholeCharm(ops.CharmBase):
         """Return the machine to a usable state before the unit goes.
 
         A failure is re-raised: nothing left to converge afterwards.
-        See ADR-0005 §2.9.
+        See ADR-0005 §2.9. The exporter drop-in carries the admin
+        password — it must be cleaned up the same way the resolved
+        drop-in is (B2).
         """
-        logger.info("Removing: restoring the systemd-resolved stub listener.")
+        logger.info("Removing: cleaning up the exporter and restoring DNS.")
+        try:
+            self._exporter.remove_drop_in()
+        except pihole_exporter.PiholeExporterError as err:
+            logger.error(
+                "Could not remove the exporter drop-in: %s. Remove it by hand: rm -f %s",
+                err,
+                pihole_state.EXPORTER_DROP_IN,
+            )
+        try:
+            self._exporter.remove()
+        except pihole_exporter.PiholeExporterError as err:
+            logger.error(
+                "Could not remove the exporter snap: %s. Remove it by hand: snap remove %s",
+                err,
+                pihole_state.EXPORTER_SNAP_NAME,
+            )
         try:
             resolved.restore()
         except resolved.ResolvedError as err:
@@ -287,6 +329,21 @@ class PiholeCharm(ops.CharmBase):
         except (ops.SecretNotFoundError, *WORKLOAD_ERRORS) as err:
             event.fail(f"the password was not rotated: {err}")
             return
+
+        # If the exporter is installed, the new password must reach its
+        # drop-in before the next scrape — a stale password wedges it
+        # (rejected SID → failed re-auth). See ADR-0008 §2.2.
+        if self._exporter.revision() is not None:
+            try:
+                self._exporter.write_drop_in(password=password)
+                # Restart, not start: the Environment= drop-in is read
+                # at process start, and snap start is a no-op on an
+                # active service (B1).
+                self._exporter.restart()
+            except pihole_exporter.PiholeExporterError as err:
+                logger.warning("could not update the exporter after password rotation: %s", err)
+                # Non-fatal: the next reconcile will detect the drop-in
+                # drift and emit RestartExporter to recover (B1).
 
         problem = pihole_state.password_problem(self._pihole.admin_password_state(password))
         if problem is not None:
@@ -467,21 +524,27 @@ def _intent_from(
     config: pihole_config.PiholeConfig,
     secrets: str | None,
     relations: pihole_state.TLSIntent,
+    *,
+    exporter_needed: bool = False,
 ) -> pihole_state.DeclaredIntent:
-    """Assemble the intent from the three Juju sources.
+    """Assemble the intent from Juju sources.
 
     Each parameter is its source's contribution: `config` is the
     validated model, `secrets` is the admin-password secret's
     content (read or ensured by the caller — the rule-7 split),
-    and `relations` is the certificates relation's slice, parsed
-    by the requirer library. `NoIntentYet` without a password — a
-    follower waiting for the leader. See ADR-0005 §2.6 and
-    docs/pattern.md.
+    `relations` is the certificates relation's slice, parsed by the
+    requirer library, and `exporter_needed` is whether the cos-agent
+    relation is present (ADR-0008 §2.2). `NoIntentYet` without a
+    password — a follower waiting for the leader. See ADR-0005 §2.6
+    and docs/pattern.md.
     """
     if secrets is None:
         return pihole_state.NoIntentYet()
     return pihole_state.PiholeIntent(
-        admin_password=secrets, tls=relations, **config.intent_fields()
+        admin_password=secrets,
+        tls=relations,
+        exporter_needed=exporter_needed,
+        **config.intent_fields(),
     )
 
 

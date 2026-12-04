@@ -72,11 +72,10 @@ Ordered by estimated value — user impact against implementation risk.
    or transactional**, which is why it is deferred rather than scheduled: we will
    not add a permanent config option whose reconcile step is unproven. Needs a
    proven idempotent design first. (ADR-0006)
-2. **Pi-hole-specific metrics via an exporter** — the requirement was stated
-   (2026-09-07) and the options researched; none of the community exporters is
-   shippable and the decision is to defer, taking host metrics via the
-   subordinate's `node-exporter` meanwhile. The record and the re-open trigger
-   (someone restating the need) live in ADR-0008 §2.2. (ADR-0008)
+2. **Pi-hole-specific metrics via an exporter** — **DECIDED 2026-12-03**: the
+   deferral's premises expired upstream, ADR-0008 §2.2 was amended to choose
+   the community exporter, and the work graduated to
+   [Stage 6](roadmap.md#stage-6--metrics), now open. (ADR-0008)
 3. **Upstream resolver relation** — would let Pi-hole learn a recursive resolver's
    address instead of the operator copying it by hand. **Blocked on two things that
    do not exist** (checked 2026-08-08): there is no `unbound` charm on Charmhub, and
@@ -103,18 +102,22 @@ Ordered by estimated value — user impact against implementation risk.
 Items reviewers raised and stages shipped with, each with what would make it
 worth doing:
 
-- **The COS rule directories cannot carry placeholder files, so they are not
-  in git.** A `.gitkeep` in `src/prometheus_alert_rules/` or
+- **The COS alert-rule directories cannot carry placeholder files, so they
+  are not in git.** A `.gitkeep` in `src/prometheus_alert_rules/` or
   `src/loki_alert_rules/` breaks the vendored `COSAgentProvider`: the
   empty-rules path feeds a stray value through `DatabagModel`'s json-decoding
   validators, the publish dies inside the library's own `except`, and the
   `config` databag key never lands — `test_cos_agent_databag_publication`
   catches it (discovered 2026-10-04; a file in `src/grafana_dashboards/` is
-  harmless, the wart is specific to the alert-rules dirs). The dirs therefore
-  exist empty on the working tree but are untracked, so a fresh clone does not
-  have them. **Trigger:** the first real `.rules` file lands (the dirs become
-  tracked then, with real content), or a `charmcraft fetch-libs` refresh brings
-  a vendored `cos_agent` that tolerates non-rule files in an empty rules dir.
+  harmless, the wart is specific to the alert-rule dirs). Those two
+  directories therefore exist empty on the working tree but are untracked,
+  so a fresh clone does not have them;
+  `src/grafana_dashboards/` no longer shares that state — it carries the
+  exporter dashboard (Stage 6, 2026-12-04) and is tracked with real
+  content. **Trigger:** the first real `.rules` file lands (the alert-rule
+  dirs become tracked then, with real content), or a `charmcraft fetch-libs`
+  refresh brings a vendored `cos_agent` that tolerates non-rule files in an
+  empty rules dir.
 - **The read-back verifier in `pihole.py` is 54 lines with six near-identical
   `raise` blocks**, and re-parses `pihole.toml` once per key. **Trigger:** the
   next key whose comparison is not string/bool/array, or the first time someone
@@ -138,6 +141,13 @@ worth doing:
   retained `network-control`/`firewall-control` capability matters.
 
 ## Deferred from ADRs
+
+- **Extending ADR-0012's automated snap bump to the exporter snap.** The bump
+  automation compares against `SNAP_REVISIONS` only; the new
+  `EXPORTER_SNAP_REVISIONS` map (Stage 6) is pinned and bumped by hand.
+  **Trigger:** the exporter snap's pinned revision actually needs bumping more
+  than once, or the upstream ships a second track worth tracking.
+  (ADR-0008 §2.2, amended 2026-12-03)
 
 - **`tls-dns-names` — DNS SANs for the certificate (the domain case).** The CSR
   carries the unit's IP and `pi.hole` only; an operator reaching the UI by DNS

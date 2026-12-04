@@ -412,6 +412,21 @@ class Runner(Protocol):
         ...
 
 
+class _ExporterDelegate(Protocol):
+    """The facts ``Pihole`` delegates to a ``PiholeExporter``.
+
+    Narrow enough that any object with these methods satisfies it,
+    wide enough that ``Pihole`` does not import ``PiholeExporter``.
+    See ADR-0008 §2.2.
+    """
+
+    def revision(self) -> str | None: ...
+    def pinned_revision(self) -> str | None: ...
+    def active(self) -> bool: ...
+    def metrics_ready(self) -> bool: ...
+    def drop_in_matches(self, expected: str) -> bool: ...
+
+
 def _subprocess_run(
     args: Sequence[str],
     *,
@@ -441,6 +456,8 @@ class Pihole:
         monotonic: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
         tls_handshake: Callable[..., str] = ssl.get_server_certificate,
+        *,
+        exporter: _ExporterDelegate,
     ) -> None:
         self._cache_factory = cache_factory
         self._run = run
@@ -451,11 +468,10 @@ class Pihole:
         self._machine = machine
         self._api = api or FTLApi(snap_data=snap_data)
         self._probe_udp_port = probe_udp_port
-        # Injected together: every bounded wait is a deadline plus a
-        # sleep, and faking one without the other measures wall time.
         self._monotonic = monotonic
         self._sleep = sleep
         self._tls_handshake = tls_handshake
+        self._exporter = exporter
 
     def installed_revision(self) -> str | None:
         """Return the installed revision, or None if not installed."""
@@ -589,6 +605,31 @@ class Pihole:
             logger.warning("could not read the charm TLS PEM: %s", err)
             return None
         return pem_digest(content)
+
+    # -- Exporter facts, delegated to a ``PiholeExporter``. ----
+    # See ADR-0008 §2.2. The delegate is a required constructor
+    # argument: `Pihole` is constructed in one place (charm.py) and
+    # always with the exporter beside it, so there is no None arm.
+
+    def exporter_revision(self) -> str | None:
+        """The installed exporter revision, or None."""
+        return self._exporter.revision()
+
+    def exporter_pinned_revision(self) -> str | None:
+        """The exporter revision pinned for this architecture."""
+        return self._exporter.pinned_revision()
+
+    def exporter_active(self) -> bool:
+        """Whether the exporter daemon is running."""
+        return self._exporter.active()
+
+    def exporter_metrics_ready(self) -> bool:
+        """Whether /metrics on the loopback returns exposition text."""
+        return self._exporter.metrics_ready()
+
+    def exporter_drop_in_matches(self, expected: str) -> bool:
+        """Whether the on-disk drop-in matches the expected content."""
+        return self._exporter.drop_in_matches(expected)
 
     def port53_released(self) -> bool:
         """Report whether port 53 is free for Pi-hole."""
