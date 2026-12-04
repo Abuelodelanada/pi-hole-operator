@@ -16,6 +16,7 @@ import socket
 import subprocess
 import urllib.error
 from collections.abc import Callable, Sequence
+from unittest.mock import MagicMock
 
 import pytest
 import tenacity
@@ -80,11 +81,39 @@ def test_an_uninstalled_snap_reports_no_revision(
         cache_factory=FakeCache(FakeSnap(present=False)),
         run=fake_runner,
         snap_data=snap_data,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the machine is read
     # THEN it is absent, which is the state `compute` bootstraps from
     assert workload.installed_revision() is None
+
+
+def test_exporter_fact_delegation(
+    workload: pihole.Pihole,
+    exporter_delegate: MagicMock,
+):
+    """``Pihole`` delegates every exporter fact to its delegate.
+
+    The delegate is a required constructor argument (ADR-0008 §2.2);
+    these methods only forward. ``fetch`` reads them through
+    ``PiholeFacts``, and the charm-level tests mock ``Pihole`` itself,
+    so this is the one place the forwarding is pinned.
+    """
+    # GIVEN a workload whose delegate records every call
+    # (the same instance the workload fixture wired in)
+
+    # WHEN each fact is read through Pihole
+    workload.exporter_revision()
+    exporter_delegate.revision.assert_called_once_with()
+    workload.exporter_pinned_revision()
+    exporter_delegate.pinned_revision.assert_called_once_with()
+    workload.exporter_active()
+    exporter_delegate.active.assert_called_once_with()
+    workload.exporter_metrics_ready()
+    exporter_delegate.metrics_ready.assert_called_once_with()
+    workload.exporter_drop_in_matches("expected")
+    exporter_delegate.drop_in_matches.assert_called_once_with("expected")
 
 
 def test_a_snapd_failure_is_reported_as_absent_not_raised(
@@ -96,6 +125,7 @@ def test_a_snapd_failure_is_reported_as_absent_not_raised(
         cache_factory=FakeCache(None),
         run=fake_runner,
         snap_data=snap_data,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the facts are read
@@ -156,6 +186,7 @@ def test_snap_check_returns_its_exit_code_verbatim(
         cache_factory=FakeCache(fake_snap),
         run=runner,
         snap_data=snap_data,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN it is run
@@ -255,6 +286,7 @@ def test_machine_ipv4_addresses_parses_ip_output(
         run=runner,
         snap_data=snap_data,
         resolved_drop_in=drop_in,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the fact is read
@@ -301,6 +333,7 @@ def test_machine_ipv4_addresses_excludes_link_and_host_scope(
         run=runner,
         snap_data=snap_data,
         resolved_drop_in=drop_in,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the fact is read
@@ -322,6 +355,7 @@ def test_machine_ipv4_addresses_returns_none_on_command_failure(
         run=runner,
         snap_data=snap_data,
         resolved_drop_in=drop_in,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the fact is read
@@ -347,6 +381,7 @@ def test_machine_ipv4_addresses_returns_none_on_oserror(
         run=runner,
         snap_data=snap_data,
         resolved_drop_in=drop_in,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the fact is read
@@ -374,6 +409,7 @@ def test_port67_free_probes_the_port(
         snap_data=snap_data,
         resolved_drop_in=drop_in,
         probe_udp_port=probe,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the fact is read
@@ -400,6 +436,7 @@ def test_port67_free_reports_taken_when_bind_fails(
         snap_data=snap_data,
         resolved_drop_in=drop_in,
         probe_udp_port=probe,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the fact is read
@@ -456,6 +493,7 @@ def test_install_does_not_believe_snapd_without_a_revision(
         cache_factory=FakeCache(FakeSnap(present=False, honest=False)),
         run=fake_runner,
         snap_data=snap_data,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the snap is installed
@@ -475,6 +513,7 @@ def test_install_retries_a_flaky_store_a_bounded_number_of_times(
         run=fake_runner,
         snap_data=snap_data,
         retry_wait=tenacity.wait_none(),
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the snap is installed
@@ -496,6 +535,7 @@ def test_install_gives_up_rather_than_retrying_forever(
         run=fake_runner,
         snap_data=snap_data,
         retry_wait=tenacity.wait_none(),
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the snap is installed
@@ -547,6 +587,7 @@ def test_install_retries_every_snap_error_not_just_snap_error(
         run=fake_runner,
         snap_data=snap_data,
         retry_wait=tenacity.wait_none(),
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the snap is installed
@@ -577,6 +618,7 @@ def test_an_install_failure_names_the_snapd_remedy(snap_data: pathlib.Path):
         run=runner,
         snap_data=snap_data,
         retry_wait=tenacity.wait_none(),
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the snap is installed
@@ -599,6 +641,7 @@ def test_an_install_that_lands_nothing_names_the_snapd_remedy(
         cache_factory=FakeCache(FakeSnap(present=False, honest=False)),
         run=FakeRunner(),
         snap_data=snap_data,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the snap is installed
@@ -665,6 +708,7 @@ def test_start_does_not_believe_snapd_without_an_active_service(
         cache_factory=FakeCache(FakeSnap(active=False, honest=False)),
         run=fake_runner,
         snap_data=snap_data,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN it is started
@@ -712,6 +756,7 @@ def test_no_effect_lets_a_snapd_lookup_failure_escape(
         run=fake_runner,
         snap_data=snap_data,
         retry_wait=tenacity.wait_none(),
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN each effect is attempted
@@ -737,6 +782,7 @@ def test_a_snapd_refusal_to_start_the_daemon_is_named_rather_than_re_raised(
         ),
         run=fake_runner,
         snap_data=snap_data,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the daemon is started
@@ -762,6 +808,7 @@ def test_a_missing_pihole_wrapper_is_named_and_never_quotes_the_password(
         cache_factory=FakeCache(fake_snap),
         run=FakeRunner(effect=_missing_wrapper),
         snap_data=snap_data,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the password is applied
@@ -784,6 +831,7 @@ def test_a_diagnostic_that_cannot_run_is_not_reported_as_an_exit_code(
         cache_factory=FakeCache(fake_snap),
         run=FakeRunner(effect=_missing_wrapper),
         snap_data=snap_data,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the diagnostic is run
@@ -1020,6 +1068,7 @@ def test_setting_the_password_uses_the_v6_command_and_never_snap_set(
         cache_factory=FakeCache(fake_snap),
         run=runner,
         snap_data=snap_data,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the password is applied
@@ -1042,6 +1091,7 @@ def test_the_password_never_reaches_a_v5_flag(
         cache_factory=FakeCache(fake_snap),
         run=runner,
         snap_data=snap_data,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the password is applied
@@ -1095,6 +1145,7 @@ def test_a_failing_setpassword_does_not_leak_the_password(
         cache_factory=FakeCache(fake_snap),
         run=FakeRunner(returncode=1),
         snap_data=snap_data,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the password is applied
@@ -1246,6 +1297,7 @@ def test_wait_for_dhcp_bind_returns_when_ftl_holds_the_port(
         snap_data=snap_data,
         monotonic=clock.monotonic,
         sleep=clock.sleep,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the wait runs
@@ -1274,6 +1326,7 @@ def test_wait_for_dhcp_bind_retries_until_the_bind_appears(
         snap_data=snap_data,
         monotonic=clock.monotonic,
         sleep=clock.sleep,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the wait runs
@@ -1301,6 +1354,7 @@ def test_wait_for_dhcp_bind_times_out_when_ftl_never_binds(
         snap_data=snap_data,
         monotonic=clock.monotonic,
         sleep=clock.sleep,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the wait runs past its deadline
@@ -1331,6 +1385,7 @@ def test_wait_for_dhcp_bind_ignores_a_socket_on_port_6700(
         snap_data=snap_data,
         monotonic=clock.monotonic,
         sleep=clock.sleep,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the wait runs
@@ -1356,6 +1411,7 @@ def test_wait_for_dhcp_bind_accepts_the_ipv6_listener_form(
         snap_data=snap_data,
         monotonic=clock.monotonic,
         sleep=clock.sleep,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the wait runs
@@ -1380,6 +1436,7 @@ def test_wait_for_dhcp_bind_tolerates_a_failed_ss_read(
         snap_data=snap_data,
         monotonic=clock.monotonic,
         sleep=clock.sleep,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the wait runs
@@ -1401,6 +1458,7 @@ def test_wait_for_dhcp_bind_tolerates_a_nonzero_ss_exit(
         snap_data=snap_data,
         monotonic=clock.monotonic,
         sleep=clock.sleep,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the wait runs
@@ -1426,6 +1484,7 @@ def test_wait_for_dhcp_bind_skips_malformed_ss_lines(
         snap_data=snap_data,
         monotonic=clock.monotonic,
         sleep=clock.sleep,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the wait runs
@@ -1455,6 +1514,7 @@ def test_wait_for_dhcp_bind_does_not_accept_a_foreign_owner(
         snap_data=snap_data,
         monotonic=clock.monotonic,
         sleep=clock.sleep,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the wait runs
@@ -1820,6 +1880,7 @@ def test_a_hold_snapd_claims_but_does_not_show_is_caught(
         cache_factory=FakeCache(FakeSnap(honest=False)),
         run=FakeRunner(),
         snap_data=snap_data,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the hold is applied
@@ -1851,12 +1912,14 @@ def test_the_pinned_revision_fact_follows_the_machine(
         run=fake_runner,
         snap_data=snap_data,
         machine=lambda: "x86_64",
+        exporter=MagicMock(name="exporter"),
     )
     arm = pihole.Pihole(
         cache_factory=FakeCache(fake_snap),
         run=fake_runner,
         snap_data=snap_data,
         machine=lambda: "aarch64",
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN each reads the revision it pins
@@ -1877,6 +1940,7 @@ def test_an_unpinned_architecture_refuses_to_install(
         run=fake_runner,
         snap_data=snap_data,
         machine=lambda: "riscv64",
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the install is attempted
@@ -1921,6 +1985,7 @@ def test_connected_plugs_parses_snap_connections_output(
     workload = pihole.Pihole(
         cache_factory=FakeCache(fake_snap),
         snap_data=snap_data,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the connected plugs are read
@@ -1970,6 +2035,7 @@ def test_connect_plugs_connects_and_reads_back(
     workload = pihole.Pihole(
         cache_factory=FakeCache(fake_snap),
         snap_data=snap_data,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN time-control is connected
@@ -2006,6 +2072,7 @@ def test_connect_plugs_skips_already_connected(
     workload = pihole.Pihole(
         cache_factory=FakeCache(fake_snap),
         snap_data=snap_data,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN time-control is connected (already connected)
@@ -2034,6 +2101,7 @@ def test_gravity_schedule_reads_our_drop_in(
         cache_factory=FakeCache(fake_snap),
         snap_data=snap_data,
         gravity_timer_drop_in=drop_in,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the schedule is read
@@ -2047,6 +2115,7 @@ def test_gravity_schedule_reads_our_drop_in(
         cache_factory=FakeCache(fake_snap),
         snap_data=snap_data,
         gravity_timer_drop_in=tmp_path / "absent.conf",
+        exporter=MagicMock(name="exporter"),
     )
     assert workload_absent.gravity_schedule() is None
 
@@ -2064,6 +2133,7 @@ def test_gravity_schedule_malformed_drop_in_yields_none(
         cache_factory=FakeCache(fake_snap),
         snap_data=snap_data,
         gravity_timer_drop_in=drop_in,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the schedule is read
@@ -2093,6 +2163,7 @@ def test_gravity_schedule_validation_and_drop_in_paths_error_paths(
             cache_factory=FakeCache(fake_snap),
             snap_data=snap_data,
             gravity_timer_drop_in=drop_in,
+            exporter=MagicMock(name="exporter"),
         )
 
     def run_ok(
@@ -2213,6 +2284,7 @@ def test_write_gravity_timer_writes_drop_in_and_reads_back(
         cache_factory=FakeCache(fake_snap),
         snap_data=snap_data,
         gravity_timer_drop_in=drop_in,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the timer is written
@@ -2240,6 +2312,7 @@ def test_remove_gravity_timer_removes_drop_in(
         cache_factory=FakeCache(fake_snap),
         snap_data=snap_data,
         gravity_timer_drop_in=drop_in,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the timer is removed
@@ -2259,6 +2332,7 @@ def test_update_gravity_runs_pihole_g(
         cache_factory=FakeCache(fake_snap),
         run=runner,
         snap_data=snap_data,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN gravity is updated without force
@@ -2278,6 +2352,7 @@ def test_update_gravity_with_force_passes_flag(
         cache_factory=FakeCache(fake_snap),
         run=runner,
         snap_data=snap_data,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN gravity is updated with force
@@ -2308,6 +2383,7 @@ def test_connected_plugs_oserror_returns_the_safe_default(
     workload = pihole.Pihole(
         cache_factory=FakeCache(fake_snap),
         snap_data=snap_data,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN connected_plugs is called
@@ -2339,6 +2415,7 @@ def test_connected_plugs_nonzero_return_returns_empty(
     workload = pihole.Pihole(
         cache_factory=FakeCache(fake_snap),
         snap_data=snap_data,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN connected_plugs is called
@@ -2372,6 +2449,7 @@ def test_connected_plugs_skips_non_matching_lines(
     workload = pihole.Pihole(
         cache_factory=FakeCache(fake_snap),
         snap_data=snap_data,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the connected plugs are read
@@ -2405,6 +2483,7 @@ def test_connect_plugs_called_process_error(
     workload = pihole.Pihole(
         cache_factory=FakeCache(fake_snap),
         snap_data=snap_data,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN connect_plugs is called
@@ -2433,6 +2512,7 @@ def test_connect_plugs_oserror(
     workload = pihole.Pihole(
         cache_factory=FakeCache(fake_snap),
         snap_data=snap_data,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN connect_plugs is called
@@ -2460,6 +2540,7 @@ def test_connect_plugs_missing_after_connect(
     workload = pihole.Pihole(
         cache_factory=FakeCache(fake_snap),
         snap_data=snap_data,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN connect_plugs is called
@@ -2485,6 +2566,7 @@ def test_gravity_schedule_oserror(
         cache_factory=FakeCache(fake_snap),
         snap_data=snap_data,
         gravity_timer_drop_in=drop_in,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN gravity_schedule is called
@@ -2517,6 +2599,7 @@ def test_write_gravity_timer_oserror_write(
         cache_factory=FakeCache(fake_snap),
         snap_data=snap_data,
         gravity_timer_drop_in=drop_in,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the timer is written
@@ -2554,6 +2637,7 @@ def test_write_gravity_timer_readback_mismatch(
         cache_factory=FakeCache(fake_snap),
         snap_data=snap_data,
         gravity_timer_drop_in=drop_in,
+        exporter=MagicMock(name="exporter"),
     )
 
     # Write it first so it exists, then monkey-patch read_text to lie
@@ -2597,6 +2681,7 @@ def test_write_gravity_timer_daemon_reload_error(
         cache_factory=FakeCache(fake_snap),
         snap_data=snap_data,
         gravity_timer_drop_in=drop_in,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the timer is written
@@ -2637,6 +2722,7 @@ def test_write_gravity_timer_drop_in_paths_missing(
         cache_factory=FakeCache(fake_snap),
         snap_data=snap_data,
         gravity_timer_drop_in=drop_in,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the timer is written
@@ -2659,6 +2745,7 @@ def test_remove_gravity_timer_no_drop_in_is_noop(
         cache_factory=FakeCache(fake_snap),
         snap_data=snap_data,
         gravity_timer_drop_in=drop_in,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the timer is removed
@@ -2688,6 +2775,7 @@ def test_remove_gravity_timer_oserror_unlink(
         cache_factory=FakeCache(fake_snap),
         snap_data=snap_data,
         gravity_timer_drop_in=drop_in,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the timer is removed
@@ -2723,6 +2811,7 @@ def test_remove_gravity_timer_still_exists_after_unlink(
         cache_factory=FakeCache(fake_snap),
         snap_data=snap_data,
         gravity_timer_drop_in=drop_in,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the timer is removed
@@ -2755,6 +2844,7 @@ def test_remove_gravity_timer_daemon_reload_error(
         cache_factory=FakeCache(fake_snap),
         snap_data=snap_data,
         gravity_timer_drop_in=drop_in,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN the timer is removed
@@ -2782,6 +2872,7 @@ def test_update_gravity_pihole_error_on_oserror(
         cache_factory=FakeCache(fake_snap),
         run=runner,
         snap_data=snap_data,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN gravity is updated
@@ -2800,6 +2891,7 @@ def test_update_gravity_called_process_error_converts(
         cache_factory=FakeCache(fake_snap),
         run=runner,
         snap_data=snap_data,
+        exporter=MagicMock(name="exporter"),
     )
 
     # WHEN gravity is updated
@@ -2827,6 +2919,7 @@ def test_snap_check_exit_0_returns_ok(
         cache_factory=FakeCache(fake_snap),
         run=runner,
         snap_data=snap_data,
+        exporter=MagicMock(name="exporter"),
     )
     # WHEN the diagnostic is run
     result = workload.snap_check()
@@ -2844,6 +2937,7 @@ def test_snap_check_exit_1_returns_config_error(
         cache_factory=FakeCache(fake_snap),
         run=runner,
         snap_data=snap_data,
+        exporter=MagicMock(name="exporter"),
     )
     # WHEN the diagnostic is run
     result = workload.snap_check()
@@ -2876,6 +2970,7 @@ def test_restart_catches_inactive_service(
         cache_factory=FakeCache(FakeSnap(active=False, honest=False)),
         run=fake_runner,
         snap_data=snap_data,
+        exporter=MagicMock(name="exporter"),
     )
     # WHEN the daemon is restarted
     # THEN the read-back catches it
@@ -2894,6 +2989,7 @@ def test_snap_check_unexpected_exit_code(
         cache_factory=FakeCache(fake_snap),
         run=runner,
         snap_data=snap_data,
+        exporter=MagicMock(name="exporter"),
     )
     # WHEN the diagnostic is run
     # THEN it raises PiholeError rather than silently inventing a
@@ -3470,6 +3566,7 @@ def _make_tls_workload(
         tls_handshake=handshake,
         monotonic=clock.monotonic,
         sleep=clock.sleep,
+        exporter=MagicMock(name="exporter"),
     )
 
 

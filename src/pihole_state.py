@@ -37,6 +37,11 @@ def revision_for(machine: str) -> str | None:
     return SNAP_REVISIONS.get(_SNAP_ARCH.get(machine, ""))
 
 
+def exporter_revision_for(machine: str) -> str | None:
+    """The pinned exporter revision for a `platform.machine()` value."""
+    return EXPORTER_SNAP_REVISIONS.get(_SNAP_ARCH.get(machine, ""))
+
+
 SNAP_DATA = Path(f"/var/snap/{SNAP_NAME}/current")
 """Resolved through `current`; the real path is revision-versioned."""
 
@@ -93,7 +98,7 @@ DHCP_PORTS: tuple[tuple[PortProtocol, int], ...] = (("udp", 67),)
 See ADR-0006 §2.8.
 """
 
-# -- TLS constants. See ADR-0011 §4.4 and snap-constraints §5.3. ------
+# -- TLS constants. See ADR-0011 §4.4 and snap-constraints §5.3. -----
 
 TLS_CHARM_PEM = Path("etc/pihole/tls-charm.pem")
 """The charm-owned PEM file, relative to ``$SNAP_DATA``.
@@ -128,6 +133,73 @@ TLS_VERIFY_TIMEOUT = 30.0
 restart.
 """
 
+# -- Exporter constants. See ADR-0008 §2.2. ---------------------------
+
+EXPORTER_SNAP_NAME = "pihole-exporter"
+"""The community Prometheus exporter for Pi-hole, packaged as a snap."""
+
+EXPORTER_SNAP_REVISIONS: Mapping[str, str] = {"amd64": "7", "arm64": "8"}
+"""The exporter snap revisions this charm's release is built against.
+See ADR-0010 — the same revision-is-policy argument applies."""
+
+EXPORTER_SCRAPE_PORT = 9617
+"""The port the exporter serves ``/metrics`` on (upstream default)."""
+
+EXPORTER_DAEMON = "daemon"
+"""The exporter daemon's **app name inside the snap** — bare, never
+``<snap>.<app>``: charmlibs' ``Snap.start``/``restart`` prefix the snap
+name themselves (``_snap_daemons`` builds ``<snap>.<service>``), and
+``Snap.services`` keys by this same bare name. Same convention as
+``pihole.py``'s ``FTL_SERVICE``. Found live 2026-12-04: the full name
+made snapd reject ``snap start pihole-exporter.pihole-exporter.daemon``
+while the unit fakes — which echo what they are given — stayed green.
+The documented command confirms the shape:
+``snap start pihole-exporter.daemon``."""
+
+EXPORTER_SERVICE = f"snap.{EXPORTER_SNAP_NAME}.{EXPORTER_DAEMON}.service"
+"""The full systemd unit name for the exporter daemon. Unlike
+``EXPORTER_DAEMON`` this one is a unit name, so it carries both the
+snap and the app: ``snap.<snap>.<app>.service``."""
+
+EXPORTER_DROP_IN_DIR = Path(f"/etc/systemd/system/{EXPORTER_SERVICE}.d")
+"""The host directory for the charm's environment drop-in."""
+
+EXPORTER_DROP_IN = EXPORTER_DROP_IN_DIR / "override.conf"
+"""The host file the charm writes to configure the exporter daemon."""
+
+EXPORTER_METRICS_ORIGIN = f"http://127.0.0.1:{EXPORTER_SCRAPE_PORT}"
+"""Loopback URL to probe ``/metrics`` after enabling the daemon."""
+
+EXPORTER_METRICS_TIMEOUT = 30.0
+"""Seconds to wait for the exporter to serve ``/metrics``."""
+
+# The exporter connects to the Pi-hole API at the same origin the
+# charm's own FTL API client uses. See ADR-0008 §2.2.
+EXPORTER_PIHOLE_HOSTNAME = "127.0.0.1"
+EXPORTER_PIHOLE_PORT = 80
+EXPORTER_PIHOLE_PROTOCOL = "http"
+
+# Prometheus exposition-format markers, line-start anchored to exclude
+# body text that merely contains them as substrings (S5 — an HTTP 200
+# HTML error page with "# HELP" mid-line must not pass as ready).
+EXPOSITION_MARKERS: tuple[str, ...] = ("# HELP", "# TYPE")
+
+
+def expected_exporter_drop_in(password: str) -> str:
+    """Build the expected drop-in content for a given password.
+
+    Pure — the pure core can compute what the file *should* contain
+    without importing the workload module. Used by ``fetch()`` to
+    detect drop-in drift (B1) without reading the file directly.
+    """
+    return (
+        "[Service]\n"
+        f"Environment=PIHOLE_HOSTNAME={EXPORTER_PIHOLE_HOSTNAME}\n"
+        f"Environment=PIHOLE_PORT={EXPORTER_PIHOLE_PORT}\n"
+        f"Environment=PIHOLE_PROTOCOL={EXPORTER_PIHOLE_PROTOCOL}\n"
+        f"Environment=PIHOLE_PASSWORD={password}\n"
+    )
+
 
 def config_value(toml: Mapping[str, object], key: str) -> object | None:
     """Walk one dotted key through a parsed TOML document.
@@ -158,7 +230,7 @@ class DhcpPool:
     netmask: str
 
 
-# -- TLS intent ADT. See ADR-0011 §4.4. --------------------------------
+# -- TLS intent ADT. See ADR-0011 §4.4. -------------------------------
 
 
 @final
@@ -257,6 +329,30 @@ See snap-constraints §7.3.
 """
 
 
+# -- Exporter state. See ADR-0008 §2.2. -------------------------------
+
+
+@final
+@dataclass(frozen=True)
+class ExporterAbsent:
+    """The ``pihole-exporter`` snap is not installed on this machine."""
+
+
+@final
+@dataclass(frozen=True)
+class ExporterPresent:
+    """Facts about the ``pihole-exporter`` snap read off the machine."""
+
+    revision: str
+    pinned_revision: str | None
+    active: bool
+    metrics_ready: bool
+    drop_in_matches: bool = True
+
+
+type ExporterState = ExporterAbsent | ExporterPresent
+
+
 @final
 @dataclass(frozen=True)
 class APIFacts:
@@ -304,6 +400,7 @@ class SnapPresent:
     machine_ipv4_addresses: frozenset[str] | None
     tls_cert_path: str | None
     tls_charm_pem_digest: str | None
+    exporter: ExporterState = ExporterAbsent()
 
 
 type PiholeState = SnapAbsent | SnapPresent
@@ -327,6 +424,7 @@ class PiholeIntent:
     dhcp_enabled: bool = False
     dhcp_pool: DhcpPool | None = None
     tls: TLSIntent = TLSOff()
+    exporter_needed: bool = False
 
 
 @final
@@ -549,6 +647,68 @@ class VerifyServedTLS:
     timeout: float = TLS_VERIFY_TIMEOUT
 
 
+@final
+@dataclass(frozen=True)
+class InstallExporterSnap:
+    """Install the ``pihole-exporter`` snap at the pinned revision.
+
+    See ADR-0010.
+    """
+
+
+@final
+@dataclass(frozen=True)
+class RemoveExporterSnap:
+    """Remove the ``pihole-exporter`` snap. Idempotent."""
+
+
+@final
+@dataclass(frozen=True)
+class WriteExporterDropIn:
+    """Write the systemd drop-in with Pi-hole API credentials.
+
+    Mode 0600. Carries ``PIHOLE_HOSTNAME``, ``PIHOLE_PORT``,
+    ``PIHOLE_PROTOCOL``, and ``PIHOLE_PASSWORD`` in the daemon's
+    environment.
+    """
+
+    password: str = field(repr=False)
+
+
+@final
+@dataclass(frozen=True)
+class RemoveExporterDropIn:
+    """Remove the exporter's systemd drop-in. Idempotent."""
+
+
+@final
+@dataclass(frozen=True)
+class StartExporter:
+    """Start the exporter daemon (``enable=True``). Idempotent."""
+
+
+@final
+@dataclass(frozen=True)
+class RestartExporter:
+    """Restart the exporter daemon.
+
+    The Environment= drop-in is read at process start, so a rotated
+    password needs a restart to take effect. See B1.
+    """
+
+
+@final
+@dataclass(frozen=True)
+class AwaitExporterMetrics:
+    """Poll ``GET /metrics`` on the loopback until it answers.
+
+    An exit code is not evidence (rule 6); only an exposition-format
+    response proves the daemon is serving.
+    """
+
+    timeout: float = EXPORTER_METRICS_TIMEOUT
+
+
 type PiholeOutcome = (
     ReleasePort53
     | InstallSnap
@@ -566,6 +726,13 @@ type PiholeOutcome = (
     | WriteTLSCertificate
     | RemoveTLSCertificate
     | VerifyServedTLS
+    | InstallExporterSnap
+    | RemoveExporterSnap
+    | WriteExporterDropIn
+    | RemoveExporterDropIn
+    | StartExporter
+    | RestartExporter
+    | AwaitExporterMetrics
     | Noop
 )
 
@@ -693,6 +860,33 @@ class PiholeFacts(Protocol):
         """
         ...
 
+    # -- Exporter facts. -----------------------------------------------
+
+    def exporter_revision(self) -> str | None:
+        """The installed revision of the exporter snap, or None."""
+        ...
+
+    def exporter_pinned_revision(self) -> str | None:
+        """The exporter revision pinned for this architecture."""
+        ...
+
+    def exporter_active(self) -> bool:
+        """Whether the exporter daemon is running."""
+        ...
+
+    def exporter_metrics_ready(self) -> bool:
+        """Whether ``GET /metrics`` on the loopback answers."""
+        ...
+
+    def exporter_drop_in_matches(self, expected: str) -> bool:
+        """Whether the on-disk drop-in matches the expected content.
+
+        The pure core computes ``expected`` from the intent's password
+        so it can detect a rotation-wedged exporter (B1) without
+        reading the file itself.
+        """
+        ...
+
 
 def assemble_tls_pem(leaf: str, chain: list[str], key: str) -> str:
     """Combine leaf, chain, and key into one PEM for FTL.
@@ -724,6 +918,7 @@ def fetch(pihole: PiholeFacts, admin_password: str) -> PiholeState:
 
     service = pihole.ftl_status()
     api = pihole.api_facts(admin_password)
+    exporter_revision = pihole.exporter_revision()
     return SnapPresent(
         revision=revision,
         pinned_revision=pihole.pinned_revision(),
@@ -749,6 +944,17 @@ def fetch(pihole: PiholeFacts, admin_password: str) -> PiholeState:
         machine_ipv4_addresses=pihole.machine_ipv4_addresses(),
         tls_cert_path=pihole.tls_cert_path(),
         tls_charm_pem_digest=pihole.tls_charm_pem_digest(),
+        exporter=ExporterAbsent()
+        if exporter_revision is None
+        else ExporterPresent(
+            revision=exporter_revision,
+            pinned_revision=pihole.exporter_pinned_revision(),
+            active=pihole.exporter_active(),
+            metrics_ready=pihole.exporter_metrics_ready(),
+            drop_in_matches=pihole.exporter_drop_in_matches(
+                expected_exporter_drop_in(admin_password)
+            ),
+        ),
     )
 
 
@@ -870,7 +1076,91 @@ def _converge(state: SnapPresent, intent: PiholeIntent) -> Sequence[PiholeOutcom
     elif state.gravity_schedule != intent.gravity_schedule:
         outcomes.append(WriteGravityTimer(schedule=intent.gravity_schedule))
 
+    # Exporter: presence converges from the cos-agent relation.
+    # See ADR-0008 §2.2.
+    outcomes.extend(_exporter_steps(state, intent))
+
     return tuple(outcomes) if outcomes else (Noop(),)
+
+
+def _exporter_steps(state: SnapPresent, intent: PiholeIntent) -> tuple[PiholeOutcome, ...]:
+    """Plan the exporter corrections, or empty when converged.
+
+    The exporter connects to the Pi-hole API, so Pi-hole must be
+    running before the exporter can start. See ADR-0008 §2.2.
+
+    Drop-in drift detection (B1): the Environment= drop-in is read at
+    process start, so a rotated password needs a restart to take
+    effect. The converged arm (active ∧ metrics_ready) now checks
+    ``drop_in_matches`` and emits a restart when it drifted, rather
+    than relying on a no-op start.
+    """
+    if not intent.exporter_needed:
+        # Not related: remove everything exporter-related.
+        steps: list[PiholeOutcome] = []
+        match state.exporter:
+            case ExporterPresent():
+                steps.append(RemoveExporterSnap())
+                steps.append(RemoveExporterDropIn())
+            case ExporterAbsent():
+                pass
+            case _ as unreachable:
+                assert_never(unreachable)
+        return tuple(steps)
+
+    # Exporter needed. Pi-hole must be running before the exporter can
+    # connect to it — an exporter started before FTL serves will fail.
+    if not (state.ftl_enabled and state.ftl_active):
+        return ()
+
+    steps: list[PiholeOutcome] = []
+    match state.exporter:
+        case ExporterAbsent():
+            # First install: snap, drop-in, start, then verify.
+            steps.append(InstallExporterSnap())
+            steps.append(WriteExporterDropIn(password=intent.admin_password))
+            steps.append(StartExporter())
+            steps.append(AwaitExporterMetrics())
+        case ExporterPresent():
+            # Revision drift: a manual refresh or store-side move.
+            # Re-install at the pinned revision (S4, ADR-0010).
+            if (
+                state.exporter.pinned_revision is not None
+                and state.exporter.revision != state.exporter.pinned_revision
+            ):
+                steps.append(InstallExporterSnap())
+                steps.append(WriteExporterDropIn(password=intent.admin_password))
+                steps.append(StartExporter())
+                steps.append(AwaitExporterMetrics())
+                return tuple(steps)
+
+            # The drop-in always needs a write (the workload module
+            # skips when content matches). A drifted drop-in means the
+            # password changed while the daemon was running — the env
+            # is read at process start, so a restart must follow.
+            drop_in_drifted = not state.exporter.drop_in_matches
+            steps.append(WriteExporterDropIn(password=intent.admin_password))
+
+            if not state.exporter.active:
+                # Daemon not running (crashed or never started after
+                # install). Start it; the drop-in is already current.
+                steps.append(StartExporter())
+                steps.append(AwaitExporterMetrics())
+            elif drop_in_drifted:
+                # Active but the drop-in drifted — a rotated password
+                # is in the file but the daemon still uses the old
+                # one (B1). Restart, then verify metrics recover.
+                steps.append(RestartExporter())
+                steps.append(AwaitExporterMetrics())
+            elif not state.exporter.metrics_ready:
+                # Daemon running but not yet serving /metrics.
+                steps.append(AwaitExporterMetrics())
+            # else: converged — active, metrics ready, drop-in matches.
+            # The drop-in write above is idempotent (no-op when
+            # content is unchanged).
+        case _ as unreachable:
+            assert_never(unreachable)
+    return tuple(steps)
 
 
 def _ntp_step(state: SnapPresent, intent: PiholeIntent) -> SetNtpServer | None:
@@ -1131,7 +1421,7 @@ def open_ports(intent: PiholeIntent) -> tuple[tuple[PortProtocol, int], ...]:
     return ports
 
 
-# -- Status decisions. -------------------------------------------------
+# -- Status decisions. ------------------------------------------------
 
 
 def status_without_intent(failure: Blocked | None) -> Report:

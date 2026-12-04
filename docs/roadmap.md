@@ -27,7 +27,8 @@ defines acceptance. For *why*, follow the ADR links.
 
 `docs/implementation/` gets one document per module as that module lands —
 documenting code that exists, not code we intend to write. Present today:
-[`pihole_state.md`](implementation/pihole_state.md).
+[`pihole_state.md`](implementation/pihole_state.md),
+[`pihole_exporter.md`](implementation/pihole_exporter.md) (Stage 6).
 
 ---
 
@@ -459,15 +460,89 @@ trigger to revisit are in ADR-0007 §5 and [BACKLOG.md](BACKLOG.md).
 
 ## Stage 6 — Metrics
 
-**Pi-hole-specific metrics: deferred by decision (2026-09-07).** The research
-and the decision live in [ADR-0008 §2.2](adr/0008-cos-integration.md); this
-section deliberately does not restate them. Host-level metrics arrive anyway:
-the subordinate installs and scrapes `node-exporter` itself, so relating
-`cos-agent` already yields them. When Pi-hole-specific metrics
-are wanted, a charm-owned exporter is the leading candidate.
+**Goal:** Pi-hole-specific metrics on COS, via the `pihole-exporter` snap.
 
-**Never** point `metrics_endpoints` at the FTL API — Prometheus cannot parse JSON
-and would silently collect nothing.
+**Reference:** [ADR-0008 §2.2](adr/0008-cos-integration.md) — amended in its
+header on 2026-12-03 to choose the community exporter. The expired premises,
+the deciding fact, and the accepted costs are recorded there, not here.
+
+**Deliverables**
+
+- The `pihole-exporter` snap, managed like the Pi-hole snap: its revision is
+  charm policy ([ADR-0010](adr/0010-snap-revision-is-charm-policy.md) applies
+  to every snap the charm owns), and its presence converges from the
+  `cos-agent` relation — related → present, removed → absent — in
+  `_reconcile`, idempotent both ways. Relation events are deferrable; no
+  dedicated handler (non-negotiable 1).
+- Daemon configuration, env-only: upstream has no `snap set` surface, so the
+  daemon reads a systemd drop-in under
+  `/etc/systemd/system/snap.pihole-exporter.daemon.service.d/`, mode 0600,
+  carrying `PIHOLE_HOSTNAME=127.0.0.1`, the port the charm's own API client
+  uses (80 today), `PIHOLE_PROTOCOL` matching that client's scheme (http
+  today; Stage 8 TLS will revisit this), and `PIHOLE_PASSWORD`. The drop-in is rewritten on password rotation and
+  removed on uninstall. (`PIHOLE_PASSWORD_FILE` pointing under the
+  exporter's `$SNAP_DATA` may harden this — **NOT VERIFIED** under strict
+  confinement.)
+- The scrape target, published not configured:
+  `metrics_endpoints=[{"path": "/metrics", "port": 9617}]` on
+  `COSAgentProvider` (supported in the vendored lib); the subordinate builds
+  the scrape job from the databag. **Never** point `metrics_endpoints` at the
+  FTL API — Prometheus cannot parse JSON and would silently collect nothing.
+- Verify-first, before enabling the daemon on any real deployment: the **bind
+  address** — upstream's default `0.0.0.0:9617` serves top queries and
+  sources, browsing metadata, to the network; find the env form of
+  `-bind_addr` and bind loopback, or record the accepted exposure
+  explicitly.
+- The **dashboard** — landed 2026-12-04 as
+  `src/grafana_dashboards/pihole-exporter.json`, migrated from the issue's
+  upstream 10176. The first desk check ran against the README's metric
+  table and **wrongly** flagged one query (`pihole_dns_queries_all_types`)
+  as dead; re-checked against the exporter source
+  (`internal/metrics/metrics.go`, v1.4.0) every 10176 query targets a
+  metric the exporter still emits — the panel was restored (2026-12-04;
+  the README table is stale, the source is the authority). The upstream
+  panel types were Grafana-6-era Angular (`singlestat`, `graph`,
+  `table-old`, the pie plugin) that modern Grafana does not render — all
+  migrated to the modern built-ins (`stat`, `timeseries`, `piechart`,
+  `table`). The source also confirms every metric carries a `hostname`
+  label, so the 10176 `node` variable and its `hostname=~"$node"`
+  filters are correct as upstream wrote them. **Two more live lessons
+  (2026-12-04):** first, `__inputs`/`${DS_PROMETHEUS}` does not survive
+  programmatic (cos-agent) import — Grafana's import *dialog* is what
+  processes `__inputs`; second, the grafana-side `grafana_dashboard`
+  consumer **rewrites panel datasources** to its own injected
+  `${prometheusds}`/`${lokids}` variables and deletes the source
+  variable, but never touches template-variable datasources — so a
+  dashboard whose query variable points at anything but
+  `${prometheusds}` arrives with that variable unresolved (red-!,
+  empty dropdown). The dashboard now uses `${prometheusds}` directly
+  everywhere — the name the COS pipeline itself injects — which is the
+  convention the grafana_dashboard library's own docstring documents.
+  What this desk pass cannot prove — panels rendering against a live
+  Grafana fed by a live exporter — is the unticked acceptance box below.
+- Read-backs, never exit codes (non-negotiable 6): after install, a real
+  `GET /metrics` on the loopback; after uninstall, the snap's and the
+  drop-in's absence, read back.
+
+**Acceptance**
+
+- [ ] Relating `cos-agent` installs and enables the exporter; the scrape job
+      targets `:9617` in the databag — read from **otelcol/0's** view, the
+      Stage 5 lesson that `juju show-unit pihole/0` does not display the
+      unit's own databag.
+- [ ] Pi-hole metrics visible end to end on the operator's model, through the
+      subordinate into COS.
+- [ ] Removing the relation uninstalls the snap and the drop-in; the charm
+      stays `ActiveStatus` with zero relations.
+- [ ] Password rotation rewrites the drop-in; the exporter recovers with the
+      new password (rejected SID → re-auth, upstream's own retry).
+- [ ] Every dashboard panel verified against the metrics the exporter
+      actually emits. — Desk pass 2026-12-04 against the exporter's
+      documented v1.4.0 metric table (see the dashboard deliverable
+      above); the live render check against a real Grafana is what
+      this box waits for.
+- [ ] `charm-reviewer` clean over the slice; any ADR the stage settles moves
+      Proposed → Accepted with the evidence recorded in it.
 
 ---
 

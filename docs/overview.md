@@ -43,11 +43,14 @@ pihole_state.py   ← the PURE CORE: intent, state, outcomes, status, fetch, com
 pihole.py         ← the workload: snapd, commands, pihole.toml
 ftl_api.py        ← the workload: FTL's HTTP API client
 resolved.py       ← the environment: systemd-resolved and port 53
+pihole_exporter.py ← the workload: the pihole-exporter snap, drop-in, and daemon
 ```
 
 The charm provides one optional relation, cos-agent (ADR-0008): relate it to
 opentelemetry-collector and the subordinate takes the snap's logs — through
-its read-only `logs` content slot — and host metrics.
+its read-only `logs` content slot — plus host metrics, and, since the
+ADR-0008 §2.2 amendment of 2026-12-03, the `pihole-exporter` snap whose
+`/metrics` endpoint the charm publishes as a scrape target (Stage 6).
 
 **[`charm.py`](../src/charm.py)** — Observes events and nothing more. Every
 deferrable event routes to one `_reconcile`; only events that **cannot be

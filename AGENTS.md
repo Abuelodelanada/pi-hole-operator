@@ -171,6 +171,8 @@ src/
   pihole_state.py         # functional core: intent, state, outcome ADT, status, fetch/compute
   pihole_config.py        # pydantic config model + the IntentFields TypedDict
   resolved.py             # workload: systemd-resolved port 53 orchestration
+  pihole_exporter.py      # workload: pihole-exporter snap + drop-in + daemon
+                          #   (ADR-0008 §2.2, amended 2026-12-03)
 tests/
   unit/                   # ops.testing, Model(type='lxd'); charm tests mock
                           # the workload modules, workload tests fake urlopen
@@ -192,12 +194,15 @@ does. So it is `import pihole` and `import charm`, never `from src.pihole import
 ...` — the latter works nowhere, in the charm or in the tests.
 
 Present since Stage 5: `lib/charms/grafana_agent/` (vendored via
-`charmcraft fetch-libs`, never edited, never linted). The `COSAgentProvider`
-default rule directories (`src/grafana_dashboards/`,
-`src/prometheus_alert_rules/`, `src/loki_alert_rules/`) are empty by decision —
-rules are deferred (ADR-0008 §2.1) and metrics with them (§2.2), so nothing
-lands in them until that changes. They exist on the working tree but are
-**deliberately untracked**: a placeholder file in an alert-rules dir breaks the
+`charmcraft fetch-libs`, never edited, never linted). Of the `COSAgentProvider`
+default rule directories, `src/grafana_dashboards/` carries the exporter
+dashboard (Stage 6, `pihole-exporter.json` — migrated from upstream 10176,
+whose Angular-era panel types modern Grafana does not render and whose panel
+queries were desk-checked against the exporter's metric names).
+`src/prometheus_alert_rules/` and `src/loki_alert_rules/` are empty — the
+Loki rules are deferred (ADR-0008 §2.1) and the Prometheus rules follow the
+metrics — and exist on the working tree but are **deliberately untracked**:
+a placeholder file in an alert-rules dir breaks the
 vendored provider's empty-rules path (`DatabagModel` json-decodes the stray
 value and the publish dies in the library's own `except`), discovered 2026-10-04
 — see BACKLOG.

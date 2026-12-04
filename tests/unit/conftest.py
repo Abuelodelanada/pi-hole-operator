@@ -1,6 +1,6 @@
 """Shared fixtures for the unit tests.
 
-Three things here exist to make a mistake impossible to repeat.
+Four things here exist to make a mistake impossible to repeat.
 
 `ops.testing.Model` defaults to `type="kubernetes"`, so the model type
 lives in a fixture rather than in each test: a machine charm exercised
@@ -10,6 +10,16 @@ in a Kubernetes model is in the wrong environment.
 No test of `charm.py` may patch `subprocess`, `urllib`, or `charmlibs` —
 if one needs to, the boundary between charm logic and workload logic
 has already broken.
+
+`mock_exporter` is **autouse**: it patches ``PiholeExporter`` in the
+charm module for every test, because Stage 6 armed a trap under every
+existing test — relating ``cos-agent`` now plans ``InstallExporterSnap``
+inside ``_reconcile``, and a Scenario test that attaches the relation
+without mocking the exporter drives **real snapd** on the machine
+running the suite (found 2026-12-03, running the suite on a developer
+laptop: polkit prompts and an unclosed ``HTTPError`` failed the run).
+Tests that need to configure the exporter request the fixture by name
+and get this same instance.
 
 The mocked workload is configured as a **converged** machine by
 default, so a test that cares about a drifted fact says which one, and
@@ -48,6 +58,25 @@ PINNED_REVISION = pihole_state.SNAP_REVISIONS["amd64"]
 REVISION = "1348"
 """A revision that is NOT the charm's pin — drift tests rely on it."""
 VERSION = "6.4.3"
+
+
+@pytest.fixture(autouse=True)
+def mock_exporter(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+    """Patch ``PiholeExporter`` in the charm module (autouse).
+
+    See the module docstring for why. The mock is configured for a
+    machine with no exporter installed, matching the converged state;
+    tests that need a drifted fact request this fixture by name and
+    get this same instance.
+    """
+    mock = MagicMock()
+    mock.revision.return_value = None
+    mock.pinned_revision.return_value = pihole_state.EXPORTER_SNAP_REVISIONS["amd64"]
+    mock.active.return_value = False
+    mock.metrics_ready.return_value = False
+    mock.drop_in_matches.return_value = True
+    monkeypatch.setattr(charm.pihole_exporter, "PiholeExporter", lambda: mock)
+    return mock
 
 
 @pytest.fixture
@@ -113,8 +142,17 @@ def mock_pihole(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     mock.machine_ipv4_addresses.return_value = frozenset()
     mock.tls_cert_path.return_value = None
     mock.tls_charm_pem_digest.return_value = None
+    mock.exporter_revision.return_value = None
+    mock.exporter_pinned_revision.return_value = pihole_state.EXPORTER_SNAP_REVISIONS["amd64"]
+    mock.exporter_active.return_value = False
+    mock.exporter_metrics_ready.return_value = False
+    mock.exporter_drop_in_matches.return_value = True
     mock.snap_check.return_value = pihole_state.SnapCheckOk()
-    monkeypatch.setattr(charm.pihole, "Pihole", lambda: mock)
+    monkeypatch.setattr(
+        charm.pihole,
+        "Pihole",
+        lambda **_: mock,  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    )
     return mock
 
 
@@ -609,12 +647,19 @@ def clock() -> FakeClock:
 
 
 @pytest.fixture
+def exporter_delegate() -> MagicMock:
+    """The delegate the workload fixture wires into ``Pihole``."""
+    return MagicMock(name="exporter")
+
+
+@pytest.fixture
 def workload(
     fake_snap: FakeSnap,
     fake_runner: FakeRunner,
     snap_data: pathlib.Path,
     drop_in: pathlib.Path,
     clock: FakeClock,
+    exporter_delegate: MagicMock,
 ) -> pihole.Pihole:
     """The workload module wired to fakes, with nothing that waits."""
     return pihole.Pihole(
@@ -630,4 +675,5 @@ def workload(
         api=ftl_api.FTLApi(snap_data=snap_data, sleep=clock.sleep, monotonic=clock.monotonic),
         monotonic=clock.monotonic,
         sleep=clock.sleep,
+        exporter=exporter_delegate,
     )

@@ -20,6 +20,7 @@ from ops import testing
 
 import charm
 import pihole
+import pihole_exporter
 import pihole_state
 import resolved
 from tests.unit.conftest import ADMIN_PASSWORD, VERSION, api_facts
@@ -467,14 +468,55 @@ def test_remove_restores_host_dns(
     base_state: testing.State,
     mock_pihole: MagicMock,
     mock_resolved: MagicMock,
+    mock_exporter: MagicMock,
 ):
     # GIVEN a unit about to go away
     # WHEN remove fires, which Juju does not allow a charm to defer
     ctx.run(ctx.on.remove(), base_state)
 
-    # THEN the drop-in is removed, because the snap cannot do it and
-    # this is the only thing between removal and a machine with no DNS
+    # THEN the exporter drop-in and snap are cleaned up (B2), then
+    # the resolved drop-in is removed
     assert ctx.emitted_events[0].handle.kind == "remove"
+    mock_exporter.remove_drop_in.assert_called_once_with()
+    mock_exporter.remove.assert_called_once_with()
+    mock_resolved.restore.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "failing_op",
+    ["remove_drop_in", "remove"],
+    ids=["drop-in", "snap"],
+)
+def test_remove_survives_a_failed_exporter_step(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+    mock_exporter: MagicMock,
+    failing_op: str,
+):
+    """Only the resolved restore is load-bearing in remove (B2).
+
+    The exporter steps are best-effort hygiene: whichever one fails,
+    the others still run and — above all — the host DNS restore is
+    never preempted.
+    """
+    # GIVEN a machine where one exporter step fails
+    getattr(mock_exporter, failing_op).side_effect = pihole_exporter.PiholeExporterError(
+        operation=failing_op,
+        expected="the exporter step to succeed",
+        actual="a workload hiccup",
+        remedy="run it by hand",
+    )
+
+    # WHEN remove fires
+    ctx.run(ctx.on.remove(), base_state)
+
+    # THEN the other exporter step ran anyway, and the DNS restore
+    # still ran — a snapd hiccup is not a gatekeeper
+    for op in ("remove_drop_in", "remove"):
+        if op != failing_op:
+            getattr(mock_exporter, op).assert_called_once_with()
     mock_resolved.restore.assert_called_once_with()
 
 
@@ -483,6 +525,7 @@ def test_remove_logs_the_remedy_before_letting_the_hook_fail(
     base_state: testing.State,
     mock_pihole: MagicMock,
     mock_resolved: MagicMock,
+    mock_exporter: MagicMock,
 ):
     # GIVEN a unit whose drop-in cannot be removed, which is the one
     # failure that leaves the machine with no resolver at all
@@ -581,6 +624,7 @@ def test_rotate_admin_password_generates_and_applies_a_new_one(
     base_state: testing.State,
     mock_pihole: MagicMock,
     mock_resolved: MagicMock,
+    mock_exporter: MagicMock,
 ):
     # GIVEN a converged unit
     # WHEN the rotate action runs
@@ -600,6 +644,7 @@ def test_rotate_admin_password_confirms_with_the_api_oracle(
     base_state: testing.State,
     mock_pihole: MagicMock,
     mock_resolved: MagicMock,
+    mock_exporter: MagicMock,
 ):
     # GIVEN a Pi-hole that will not accept the new password, which is
     # what `setpassword` exiting 0 on v5 syntax looks like from here.
@@ -620,6 +665,7 @@ def test_rotate_admin_password_does_not_fail_on_an_unverifiable_oracle(
     base_state: testing.State,
     mock_pihole: MagicMock,
     mock_resolved: MagicMock,
+    mock_exporter: MagicMock,
 ):
     """The reported defect, from the operator's side.
 
@@ -644,6 +690,7 @@ def test_rotate_admin_password_reports_a_workload_failure(
     base_state: testing.State,
     mock_pihole: MagicMock,
     mock_resolved: MagicMock,
+    mock_exporter: MagicMock,
 ):
     # GIVEN a workload that cannot apply the password
     mock_pihole.set_password.side_effect = pihole.PiholeError(
@@ -665,6 +712,7 @@ def test_rotate_admin_password_verifies_the_secret_write(
     mock_pihole: MagicMock,
     mock_resolved: MagicMock,
     monkeypatch: pytest.MonkeyPatch,
+    mock_exporter: MagicMock,
 ):
     # GIVEN a secret write that succeeds and takes no effect, which is
     # exactly what a missing permission looks like until the hook ends
@@ -683,6 +731,7 @@ def test_rotate_admin_password_is_leader_only(
     base_state: testing.State,
     mock_pihole: MagicMock,
     mock_resolved: MagicMock,
+    mock_exporter: MagicMock,
 ):
     # GIVEN a follower unit
     state_in = dataclasses.replace(base_state, leader=False)
@@ -914,12 +963,15 @@ def test_cos_agent_databag_publication(
     # THEN the databag carries every field the library publishes, and
     # log_slots names the snap's read-only logs content slot
     # (ADR-0008 section 1.2). Rules are still empty (deferred, section
-    # 2.1), as are dashboards and metrics (section 2.2).
+    # 2.1); the dashboards dir carries the exporter dashboard
+    # (Stage 6), so the databag must carry it too.
     unit_data = state_out.get_relation(relation.id).local_unit_data
     assert "config" in unit_data
     config = json.loads(unit_data["config"])
     assert "log_alert_rules" in config
-    assert "dashboards" in config
+    # The dashboard file is real content, not a placeholder: its
+    # absence from the databag would mean the provider died on it.
+    assert config["dashboards"], "the exporter dashboard must publish"
     assert "metrics_alert_rules" in config
     assert "metrics_scrape_jobs" in config
     assert config["log_slots"] == ["pihole-by-rajannpatel:logs"]
@@ -1873,4 +1925,223 @@ def test_tls_relation_removed_reverts_to_default(
     # THEN the config is reverted and the file removed
     mock_pihole.remove_tls_certificate.assert_called_once()
     # AND the unit is Active
+    assert state_out.unit_status == testing.ActiveStatus()
+
+
+# -- Stage 6: exporter. See ADR-0008 §2.2. ---------------------------
+
+
+# `mock_exporter` is autouse from conftest.py: every test in this
+# directory that constructs the charm gets a mocked ``PiholeExporter``,
+# and tests that need to configure it request it by name.
+
+
+def test_cos_agent_relation_installs_exporter(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+    mock_exporter: MagicMock,
+):
+    """When cos-agent is related, the exporter is installed."""
+    # GIVEN a unit related via cos-agent
+    relation = testing.Relation("cos-agent")
+    state_in = dataclasses.replace(base_state, relations={relation})
+
+    # WHEN the reconciler runs
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
+
+    # THEN the exporter was installed
+    mock_exporter.install.assert_called_once()
+    mock_exporter.write_drop_in.assert_called_once()
+    mock_exporter.start.assert_called_once()
+    mock_exporter.await_metrics.assert_called_once()
+    assert state_out.unit_status == testing.ActiveStatus()
+
+
+def test_exporter_not_installed_without_relation(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+    mock_exporter: MagicMock,
+):
+    """Without cos-agent, the exporter is never touched."""
+    # GIVEN a unit with no cos-agent relation
+    # WHEN the reconciler runs
+    state_out = ctx.run(ctx.on.config_changed(), base_state)
+
+    # THEN the exporter was not installed
+    mock_exporter.install.assert_not_called()
+    mock_exporter.write_drop_in.assert_not_called()
+    mock_exporter.start.assert_not_called()
+    assert state_out.unit_status == testing.ActiveStatus()
+
+
+def test_exporter_removed_when_relation_removed(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+    mock_exporter: MagicMock,
+):
+    """When cos-agent is removed, the exporter is uninstalled."""
+    # GIVEN a machine with the exporter installed but no cos-agent
+    # relation. The exporter state comes from mock_pihole because
+    # fetch() reads through PiholeFacts, not PiholeExporter directly.
+    mock_pihole.exporter_revision.return_value = "7"
+    mock_pihole.exporter_active.return_value = True
+    mock_pihole.exporter_metrics_ready.return_value = True
+
+    # WHEN the reconciler runs (no cos-agent relation present)
+    state_out = ctx.run(ctx.on.config_changed(), base_state)
+
+    # THEN the exporter is removed
+    mock_exporter.remove.assert_called_once()
+    mock_exporter.remove_drop_in.assert_called_once()
+    assert state_out.unit_status == testing.ActiveStatus()
+
+
+def test_exporter_is_idempotent(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+    mock_exporter: MagicMock,
+):
+    """A converged exporter emits no install on second reconcile."""
+    # GIVEN a unit related via cos-agent with the exporter already
+    # installed, running, and metrics ready
+    relation = testing.Relation("cos-agent")
+    state_in = dataclasses.replace(base_state, relations={relation})
+    mock_pihole.exporter_revision.return_value = "7"
+    mock_pihole.exporter_active.return_value = True
+    mock_pihole.exporter_metrics_ready.return_value = True
+
+    # WHEN the reconciler runs
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
+
+    # THEN install/start/await are NOT called — already converged
+    mock_exporter.install.assert_not_called()
+    mock_exporter.start.assert_not_called()
+    mock_exporter.await_metrics.assert_not_called()
+    # But the drop-in is always rewritten (idempotent at workload level)
+    mock_exporter.write_drop_in.assert_called_once()
+    assert state_out.unit_status == testing.ActiveStatus()
+
+
+def test_metrics_endpoints_published_in_cos_agent_databag(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+    mock_exporter: MagicMock,
+):
+    """The metrics_endpoints field appears in the cos-agent databag."""
+    # GIVEN a unit related via cos-agent
+    relation = testing.Relation("cos-agent")
+    state_in = dataclasses.replace(base_state, relations={relation})
+
+    # WHEN the reconciler runs
+    state_out = ctx.run(ctx.on.relation_joined(relation), state_in)
+
+    # THEN the databag contains metrics_scrape_jobs with port 9617
+    unit_data = state_out.get_relation(relation.id).local_unit_data
+    assert "config" in unit_data
+    config = json.loads(unit_data["config"])
+    assert "metrics_scrape_jobs" in config
+    # The scrape jobs are a JSON-serialised list
+    raw_jobs: object = config["metrics_scrape_jobs"]
+    if isinstance(raw_jobs, str):
+        raw_jobs = json.loads(raw_jobs)
+    assert isinstance(raw_jobs, list)
+    jobs: list[object] = raw_jobs  # pyright: ignore[reportUnknownVariableType]
+    assert len(jobs) == 1
+    # The COS provider wraps our metrics_endpoints into scrape jobs.
+    # The exact key structure varies; assert the port surfaced.
+    assert str(pihole_state.EXPORTER_SCRAPE_PORT) in json.dumps(jobs[0])
+
+
+def test_password_rotation_updates_exporter_drop_in(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+    mock_exporter: MagicMock,
+):
+    """Rotating the password rewrites the exporter drop-in."""
+    # GIVEN an exporter that is installed and running. The rotation
+    # action checks revision() directly on the PiholeExporter
+    # instance, not through mock_pihole.
+    mock_exporter.revision.return_value = "7"
+    mock_pihole.admin_password_state.return_value = pihole_state.PasswordAccepted()
+
+    # WHEN the password is rotated
+    ctx.run(ctx.on.action("rotate-admin-password"), base_state)
+
+    # THEN the exporter drop-in was rewritten and the daemon restarted
+    mock_exporter.write_drop_in.assert_called_once()
+    mock_exporter.restart.assert_called_once()
+
+
+def test_password_rotation_survives_a_failed_exporter_update(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+    mock_exporter: MagicMock,
+):
+    """A failed exporter update cannot fail the rotation (B1)."""
+    # GIVEN an installed exporter whose drop-in write fails
+    mock_exporter.revision.return_value = "7"
+    mock_exporter.write_drop_in.side_effect = pihole_exporter.PiholeExporterError(
+        operation="writing the drop-in",
+        expected="the drop-in on disk",
+        actual="a filesystem hiccup",
+        remedy="check permissions",
+    )
+    mock_pihole.admin_password_state.return_value = pihole_state.PasswordAccepted()
+
+    # WHEN the password is rotated
+    state_out = ctx.run(ctx.on.action("rotate-admin-password"), base_state)
+
+    # THEN the action still succeeded: the password is the load-bearing
+    # write, and the drop-in drift is recovered by the next reconcile's
+    # RestartExporter arm (B1) — non-fatal by contract
+    assert not isinstance(state_out.unit_status, testing.ErrorStatus)
+
+
+def test_drop_in_drift_triggers_restart_via_apply(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+    mock_exporter: MagicMock,
+):
+    """Drop-in drift reaches the RestartExporter arm in _apply (B1).
+
+    The pure-core tests prove ``_exporter_steps`` emits
+    ``RestartExporter`` when the drop-in drifted. This test proves the
+    charm's ``_apply`` arm — ``charm.py:202`` — actually calls
+    ``PiholeExporter.restart()``, which was uncovered before.
+    """
+    # GIVEN a unit related via cos-agent, with an exporter installed,
+    # active, metrics-ready, but whose drop-in no longer matches intent
+    # (a password was rotated while the daemon was running — B1).
+    relation = testing.Relation("cos-agent")
+    state_in = dataclasses.replace(base_state, relations={relation})
+    mock_pihole.exporter_revision.return_value = "7"
+    mock_pihole.exporter_pinned_revision.return_value = "7"
+    mock_pihole.exporter_active.return_value = True
+    mock_pihole.exporter_metrics_ready.return_value = True
+    mock_pihole.exporter_drop_in_matches.return_value = False
+
+    # WHEN the reconciler runs
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
+
+    # THEN the drop-in is rewritten AND the daemon is restarted,
+    # proving the RestartExporter arm in _apply (charm.py:202)
+    mock_exporter.write_drop_in.assert_called_once()
+    mock_exporter.restart.assert_called_once()
+    mock_exporter.start.assert_not_called()  # not a cold start
     assert state_out.unit_status == testing.ActiveStatus()

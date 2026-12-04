@@ -14,6 +14,34 @@ and `upgrade_charm` as a refresh event. §2.1's deferral reason updated: the
 label shapes are now observed, and the selector decision is topology, not
 `filename` — the filename label is the subordinate's mount path and embeds its
 snap revision, so a filename selector breaks on every subordinate refresh.
+**Amended:** 2026-12-03 — §2.2's deferral is reversed; its premises expired
+upstream. `eko/pihole-exporter` v1.3.0 (2026-10-26) fixed the session-model
+breakage recorded above — the session is reused across scrapes and
+re-authenticated once on rejection, with one retry — v1.3.1 (2026-10-31) fixed
+stalled `/metrics` scrapes, and v1.4.0 (2026-11-17) reads v6 `/api/history`.
+The `pihole-exporter` snap (strict confinement, `grade: stable`, packaged from
+the upstream tag; the packaging repo is our own operator's,
+Abuelodelanada/pihole-exporter-snap) shipped on the Store 2026-12-01 with
+amd64/arm64 and a `pihole-exporter` daemon service (`install-mode: disable`).
+**Decision: option A, the community exporter.** The deciding fact: the session
+machinery a charm-owned exporter exists to own
+([ADR-0009](0009-ftl-api-client-module.md)) is upstream and maintained. Costs
+accepted: the admin password at rest in the daemon's env drop-in (mode 0600,
+rewritten on rotation, removed on uninstall) — a cost option B shares — and a
+young third-party snap with a single track, the same class of risk
+[ADR-0010](0010-snap-revision-is-charm-policy.md) records for the Pi-hole snap.
+Exporter presence converges from the `cos-agent` relation in `_reconcile`; the
+scrape target publishes through `COSAgentProvider`'s `metrics_endpoints`, never
+by configuring the subordinate, and never at the FTL API (§2.2's prohibition
+stands). The stage's verify-first items — the exporter's bind address (default
+`0.0.0.0:9617` serves top queries and sources, browsing metadata; the env form
+of `-bind_addr` is **NOT VERIFIED**) and the v5-era dashboard 10176, to be
+checked against v1.4.0's metric names — live in [roadmap.md](../roadmap.md)
+Stage 6, reopened by this amendment. The exporter's
+`EXPORTER_SNAP_REVISIONS` map is outside
+[ADR-0012](0012-automated-snap-revision-bump.md)'s automated bump: that
+automation is Pi-hole-snap-specific, and extending it is deferred (BACKLOG,
+"Deferred from ADRs").
 **Related:** [ADR-0002: Tech Stack and Repository Architecture](0002-tech-stack-and-repo-architecture.md), [ADR-0006: Configuration Surface](0006-configuration-surface.md), [ADR-0009: Split the FTL API client out of `Pihole`](0009-ftl-api-client-module.md), [ADR-0010: The Snap Revision Is Charm Policy](0010-snap-revision-is-charm-policy.md)
 
 ---
@@ -140,7 +168,8 @@ merged v6 support but is broken against v6's session model — it re-authenticat
 up to 7× per scrape and wedges after one timeout, with the fixes unmerged since
 July 2025; the fork that fixes it is days old with no adoption; the only exporter
 that handles the 16-session cap correctly is Docker-only; none ship a snap; and no
-Pi-hole charm exists on Charmhub. **Decision: defer Pi-hole-specific metrics.**
+Pi-hole charm exists on Charmhub. **Decision: defer Pi-hole-specific metrics.** *(Reversed 2026-12-03 — see the
+header `Amended:` line; the premises above expired upstream.)*
 Host metrics arrive anyway — the subordinate installs and scrapes the
 `node-exporter` snap itself (verified in its source: receiver
 `prometheus/node-exporter`, job `juju_<topology>_node-exporter`), so relating
@@ -212,7 +241,9 @@ self._cos_agent = COSAgentProvider(
 is a refresh event because an upgrade can change what we publish — this one did:
 `log_slots` went from impossible to advertised, and without the event the
 subordinate keeps reading the pre-upgrade databag. No `metrics_endpoints`
-(deferred, §2.2).
+(deferred, §2.2). *(Corrected 2026-12-03: `metrics_endpoints=[{"path":
+"/metrics", "port": 9617}]` is passed since the §2.2 reversal — see the
+header `Amended:` line.)*
 
 Instantiated in `__init__` alongside the other integration objects, **composed
 never subclassed**. It manages its own relation events.
