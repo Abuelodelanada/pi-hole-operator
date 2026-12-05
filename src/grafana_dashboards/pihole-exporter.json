@@ -1,35 +1,6 @@
 {
   "annotations": {
-    "list": [
-      {
-        "name": "Alerts",
-        "datasource": {
-          "type": "prometheus",
-          "uid": "${prometheusds}"
-        },
-        "enable": true,
-        "iconColor": "red",
-        "expr": "ALERTS{alertstate=\"firing\",severity!=\"none\",juju_application!=\"otelcol\"}",
-        "titleFormat": "{{ $labels.alertname }}",
-        "textFormat": "{{ $labels.juju_application }} {{ $labels.juju_unit }}",
-        "step": "1m",
-        "hide": false
-      },
-      {
-        "name": "Pi-hole down",
-        "datasource": {
-          "type": "prometheus",
-          "uid": "${prometheusds}"
-        },
-        "enable": true,
-        "iconColor": "red",
-        "expr": "pihole_status == 0",
-        "titleFormat": "Pi-hole down",
-        "textFormat": "{{ $labels.juju_application }}",
-        "step": "1m",
-        "hide": false
-      }
-    ]
+    "list": []
   },
   "editable": true,
   "fiscalYearStartMonth": 0,
@@ -2760,5 +2731,5 @@
   "timezone": "browser",
   "title": "Pi-hole",
   "uid": "qwerty2",
-  "version": 2
+  "version": 3
 }
