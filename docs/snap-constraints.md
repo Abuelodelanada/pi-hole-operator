@@ -549,6 +549,22 @@ which restarts whenever a value changes.
 Validation is good for values and types (`400` with a precise `hint`) and **absent
 for key names: an unknown key returns `200` and is silently ignored.**
 
+**Source-verified 2026-12-16 against FTL tag v6.7:** a `PATCH /api/config`
+that changes a key flagged `FLAG_RESTART_FTL` makes FTL re-exec itself in place —
+`src/api/config.c` lines 696, 811, 835–841 set the restart unless the request
+carries `?restart=false`, `src/api/api.c` calls `restart_ftl()`, `src/signals.c`
+handles the signal, and `src/main.c` re-execs via `execvp` — so the PID does not
+change and cannot witness a restart. `dns.domain.name` is such a key
+(`src/config/config.c`, validated by `validate_dns_domain` in
+`src/config/validator.c`). The "PID unchanged after applying twice" observation
+above stands because a repeated apply changes nothing.
+
+**Verified live 2026-12-16** by
+`tests/integration/test_local_domain.py::test_changing_local_domain_restarts_ftl_in_place`:
+the change left the systemd `MainPID` unchanged, added a new
+`Restarting FTL: dnsmasq config changed` line to `FTL.log`, and rotated
+`cli_pw` (§7.2.2).
+
 ### 7.2.4 The API caps concurrent sessions at 16, and answers 429
 
 Verified 2026-08-07 on a live unit:

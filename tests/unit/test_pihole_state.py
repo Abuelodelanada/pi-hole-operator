@@ -16,6 +16,7 @@ from pihole_state import (
     API_READY_TIMEOUT,
     EXPORTER_SNAP_REVISIONS,
     FTL_DEFAULT_TLS_CERT,
+    LOCAL_DOMAIN_KEY,
     SNAP_NAME,
     SNAP_REVISIONS,
     TLS_CERT_KEY,
@@ -121,6 +122,7 @@ def converged(**overrides: object) -> SnapPresent:
         machine_ipv4_addresses=frozenset(),
         tls_cert_path=None,
         tls_charm_pem_digest=None,
+        local_domain=None,
     )
     return dataclasses.replace(state, **overrides)
 
@@ -161,6 +163,7 @@ class FactsStub:
     machine_addrs: frozenset[str] | None = frozenset()
     tls_path: str | None = None
     tls_digest: str | None = None
+    local_domain_value: str | None = None
     exporter_rev: str | None = None
     exporter_pinned: str | None = None
     exporter_active_value: bool = False
@@ -279,6 +282,11 @@ class FactsStub:
         """Report the SHA-256 digest of the charm PEM file."""
         self.reads.append("tls_charm_pem_digest")
         return self.tls_digest
+
+    def local_domain(self) -> str | None:
+        """Report the configured dns.domain.name value."""
+        self.reads.append("local_domain")
+        return self.local_domain_value
 
     def exporter_revision(self) -> str | None:
         """Report the installed exporter revision."""
@@ -549,6 +557,7 @@ def test_fetch_reads_every_fact_exactly_once():
         "gravity_schedule",
         "installed_revision",
         "listening_mode",
+        "local_domain",
         "machine_ipv4_addresses",
         "misc_nice",
         "ntp_client_active",
@@ -711,6 +720,64 @@ def test_unmanaged_listening_mode_produces_no_outcome():
 
     # THEN no SetFTLConfig is emitted for listening mode
     assert outcomes == (Noop(),)
+
+
+# -- Stage 9: local-domain drift. --------------------------------------
+
+
+def test_drifted_local_domain_yields_set_ftl_config():
+    # GIVEN a managed domain and a machine holding another
+    intent = PiholeIntent(admin_password=PASSWORD, local_domain="home.arpa")
+    state = converged(local_domain="lan")
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN the domain is applied via the API
+    assert outcomes == (
+        SetFTLConfig(password=PASSWORD, config=(("dns.domain.name", "home.arpa"),)),
+    )
+
+
+def test_matching_local_domain_is_converged():
+    # GIVEN an intent that manages a domain the machine already holds
+    intent = PiholeIntent(admin_password=PASSWORD, local_domain="home.arpa")
+    state = converged(local_domain="home.arpa")
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN nothing happens
+    assert outcomes == (Noop(),)
+
+
+def test_unmanaged_local_domain_never_emits_the_key():
+    # GIVEN an unmanaged intent and a machine holding some domain
+    intent = PiholeIntent(admin_password=PASSWORD, local_domain=None)
+    state = converged(local_domain="lan")
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN the charm leaves the key alone
+    assert outcomes == (Noop(),)
+    assert not any(
+        k == LOCAL_DOMAIN_KEY
+        for outcome in outcomes
+        if isinstance(outcome, SetFTLConfig)
+        for k, _ in outcome.config
+    )
+
+
+def test_fetch_populates_local_domain():
+    # GIVEN an installed machine whose pihole.toml names a domain
+    facts = FactsStub(local_domain_value="home.arpa")
+
+    # WHEN the world is read
+    state = fetch(facts, PASSWORD)
+
+    # THEN the fact lands in the snapshot
+    assert state == converged(local_domain="home.arpa")
 
 
 def test_none_blocking_state_drifts():

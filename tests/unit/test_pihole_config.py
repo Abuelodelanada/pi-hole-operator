@@ -197,6 +197,110 @@ def test_gravity_schedule_none_maps_to_none():
     assert fields["gravity_schedule"] is None
 
 
+# -- Stage 9: local-domain validation. ---------------------------------
+
+VALID_LABEL_63 = "a" * 63
+"""A 63-character label: the DNS maximum."""
+
+VALID_NAME_253 = ".".join(["a" * 63, "b" * 63, "c" * 63, "d" * 61])
+"""A 253-character name built from maximum-length labels."""
+
+INVALID_LABEL_64 = "a" * 64
+"""A 64-character label: one over the DNS maximum."""
+
+INVALID_NAME_254 = ".".join(["a" * 63, "b" * 63, "c" * 63, "d" * 62])
+"""A 254-character name: one over the DNS maximum."""
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("lan", "lan"),
+        ("home.arpa", "home.arpa"),
+        ("a-b.c1", "a-b.c1"),
+        ("lan.", "lan"),
+        (VALID_LABEL_63, VALID_LABEL_63),
+        (VALID_NAME_253, VALID_NAME_253),
+    ],
+)
+def test_local_domain_accepts_valid_names(raw: str, expected: str):
+    # GIVEN a valid lowercase DNS domain, possibly with one trailing dot
+    config = PiholeConfig.model_validate({"local_domain": raw})
+
+    # WHEN intent_fields is called
+    fields = dict(config.intent_fields())
+
+    # THEN the domain is normalised and carried in the intent
+    assert config.local_domain == expected
+    assert fields["local_domain"] == expected
+
+
+def test_local_domain_default_is_unmanaged():
+    # GIVEN the default configuration (an empty local-domain)
+    config = PiholeConfig()
+
+    # WHEN intent_fields is called
+    fields = dict(config.intent_fields())
+
+    # THEN the charm manages no domain
+    assert config.local_domain is None
+    assert fields["local_domain"] is None
+
+
+def test_local_domain_none_is_unmanaged():
+    # GIVEN None as local_domain (Juju may send None for unset)
+    config = PiholeConfig.model_validate({"local_domain": None})
+
+    # WHEN the model is constructed
+    # THEN it normalises to unmanaged
+    assert config.local_domain is None
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "LAN",
+        "Home.Arpa",
+        "home arpa",
+        "a..b",
+        "-a",
+        "a-",
+        ".",
+        "..",
+        "lan..",
+        INVALID_LABEL_64,
+        INVALID_NAME_254,
+        "under_score",
+        "http://x",
+        "münchen.de",
+    ],
+    ids=[
+        "uppercase",
+        "mixed-case",
+        "space",
+        "empty-label",
+        "leading-hyphen",
+        "trailing-hyphen",
+        "single-dot",
+        "double-dot",
+        "double-trailing-dot",
+        "label-64",
+        "name-254",
+        "underscore",
+        "url",
+        "non-ascii",
+    ],
+)
+def test_local_domain_rejects_invalid_names(raw: str):
+    # GIVEN an invalid local-domain value
+    # WHEN the model is constructed
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"local_domain": raw})
+
+    # THEN validation fails and names the option
+    assert "local-domain" in str(exc_info.value)
+
+
 # -- Stage 7.b: DHCP config validation. --------------------------------
 
 

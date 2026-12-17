@@ -15,6 +15,7 @@
 **Amended:** 2026-12-02 — §2.3 extends to `misc.nice`: fixed intent `-999` (niceness disabled), with no config option. In an LXD container FTL cannot raise its own priority even with `process-control` connected. With both the NTP client and niceness off, `time-control` and `process-control` are no longer requested.
 
 **Amended:** 2026-09-22 — §2.9 gains the bounded bind wait: `WaitForDhcpBind` after the enable PATCH closes the window in which a status collection would sample 67 free and Block on a self-clearing gate.
+**Amended:** 2026-12-16 — §2.1 gains `local-domain`, and §2.12 records that it is managed only when set; empty means unmanaged.
 **Related:** [ADR-0001: Charm Scope and Specification](0001-charm-scope-and-specification.md), [ADR-0004: FTL Configuration Mechanism](0004-ftl-configuration-mechanism.md), [ADR-0007: Admin Password Handling](0007-admin-password-handling.md), [ADR-0011: TLS Certificates for the Admin UI](0011-tls-certificates-for-the-admin-ui.md)
 
 ---
@@ -54,6 +55,7 @@ re-added.
 | `dhcp-range-end` | string (IPv4) | Same class as `dhcp-range-start`. See §2.9. |
 | `dhcp-router` | string (IPv4) | The gateway advertised to clients — deployment-local data, not placement. See §2.9. |
 | `dhcp-netmask` | string (dotted-quad IPv4) | Same class as `dhcp-range-start`; dotted-quad only, so the validator rejects prefix-length forms. The served subnet need not equal the unit's own — the unservable gate (see §2.9) is what stops a pool the machine cannot serve. See §2.9. |
+| `local-domain` | string (lowercase DNS domain) | No charm owns the local DNS suffix and no relation interface exists for it; a Juju space does not express a DNS suffix; an out-of-band `snap set` is not deployment shape — it is untracked configuration, and the charm needs the suffix as its own input for the local DNS naming follow-ups in [BACKLOG.md](../BACKLOG.md). Empty means unmanaged. See §2.12. |
 
 `pydantic` parses all of these via `self.load_config(PiholeConfig,
 errors="blocked")`. Dashes map to underscores automatically, `Field(alias=...)` is
@@ -331,6 +333,42 @@ The asymmetry is the reason to start narrow: **widening an enum is backward
 compatible, narrowing one is not.** A value this charm never accepted cannot be
 in anyone's deployment, whereas removing `SINGLE` after a release breaks every
 model that set it — the §1 irreversibility that governs the whole surface.
+
+### 2.12 `local-domain` is managed only when set
+
+`local-domain` is a string, default empty. Empty (`""`) means **unmanaged**: the
+charm neither reads `dns.domain.name` for intent nor writes it, so deployments
+that do not set the option keep whatever value the file holds. A non-empty value
+must be a lowercase DNS domain (letters, digits, hyphens; labels of 1–63
+characters, name of at most 253 after stripping one trailing dot), validated by
+pydantic so an invalid value blocks the unit. When set, the charm owns
+`dns.domain.name` through the existing FTL-API config path, and drift is
+reconciled like any other optional key. FTL applies the key itself, so no
+separate restart outcome is needed — see
+[snap-constraints §7.2.3](../snap-constraints.md) for the in-place re-exec
+behaviour.
+
+Approach (A), chosen: manage `dns.domain.name` through the existing FTL-API
+config path only when `local-domain` is non-empty; empty leaves it unmanaged.
+
+Rejected alternatives:
+
+- **(B) No option — out-of-band `snap set` or API.** Leaves the suffix
+  untracked and unowned: the charm cannot use it as an input for the local DNS
+  naming follow-ups in [BACKLOG.md](../BACKLOG.md), and a deployment's
+  configuration lives in two places.
+- **(C) Always managed with default `lan`, and `""` meaning "disable the
+  domain".** A charm upgrade would overwrite out-of-band values in
+  `pihole.toml` with its default; the charm would also have to invent a
+  "disable" value distinct from FTL's own semantics.
+- **(D) Infer the domain from observed FTL state.** Intent comes from the model,
+  not from the workload; adopting whatever the file currently holds would make
+  drift indistinguishable from intent and prevent the charm from correcting it.
+
+Consequences: "no local domain" is not expressible through the option — empty
+means unmanaged, not disabled; each change of the domain restarts the DNS
+resolver in place; existing `dns.hosts`, CNAME records, and DHCP hostnames are
+not rewritten.
 
 ---
 

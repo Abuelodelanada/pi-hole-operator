@@ -24,6 +24,7 @@ from ftl_api import APIConfigError, APITimeoutError, APIUnavailableError, FTLApi
 from pihole_state import (
     GRAVITY_TIMER_DROP_IN,
     GRAVITY_TIMER_UNIT,
+    LOCAL_DOMAIN_KEY,
     PIHOLE_TOML,
     PWHASH_KEY,
     SNAP_DATA,
@@ -590,6 +591,13 @@ class Pihole:
         None when ``pihole.toml`` cannot answer.
         """
         return self._ftl_config_value(TLS_CERT_KEY)
+
+    def local_domain(self) -> str | None:
+        """Return the configured ``dns.domain.name`` value.
+
+        None when ``pihole.toml`` cannot answer.
+        """
+        return self._ftl_config_value(LOCAL_DOMAIN_KEY)
 
     def tls_charm_pem_digest(self) -> str | None:
         """Return the SHA-256 hex digest of the charm-owned PEM file.

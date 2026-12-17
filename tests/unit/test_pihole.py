@@ -3516,6 +3516,40 @@ def test_tls_cert_path_reads_from_toml(workload: pihole.Pihole, snap_data: pathl
     assert result == "/custom/path.pem"
 
 
+def test_local_domain_reads_from_toml(workload: pihole.Pihole, snap_data: pathlib.Path):
+    """local_domain reads dns.domain.name from pihole.toml."""
+    # GIVEN a pihole.toml naming a local DNS domain
+    write_pihole_toml(snap_data, raw='[dns.domain]\nname = "home.arpa"\n')
+
+    # WHEN the fact is read
+    result = workload.local_domain()
+
+    # THEN the value matches
+    assert result == "home.arpa"
+
+
+def test_local_domain_absent_is_none(workload: pihole.Pihole, snap_data: pathlib.Path):
+    """local_domain returns None when dns.domain.name is absent."""
+    # GIVEN a readable pihole.toml without dns.domain.name
+    write_pihole_toml(snap_data, raw="[dns]\nupstreams = []\n")
+
+    # WHEN the fact is read
+    result = workload.local_domain()
+
+    # THEN it is None
+    assert result is None
+
+
+def test_local_domain_missing_toml_is_none(workload: pihole.Pihole):
+    """local_domain returns None when pihole.toml does not exist."""
+    # GIVEN no pihole.toml
+    # WHEN the fact is read
+    result = workload.local_domain()
+
+    # THEN it is None
+    assert result is None
+
+
 def test_tls_charm_pem_digest_returns_none_when_absent(workload: pihole.Pihole):
     """The digest is None when the charm PEM file does not exist."""
     # GIVEN no PEM file

@@ -1,7 +1,7 @@
 # Implementation roadmap
 
 **Status:** Accepted — each stage's acceptance block records its own state
-**Last updated:** 2026-11-27
+**Last updated:** 2026-12-16
 **Audience:** `charm-engineer`
 
 Staged delivery plan for the charm specified in
@@ -676,6 +676,67 @@ integrates — and the snap's self-signed baseline when they integrate none.
 - [ ] The charm still reaches `ActiveStatus` with **zero relations**.
 - [ ] The integration pair above green on LXD.
 - [ ] `charm-reviewer` clean.
+
+---
+
+## Stage 9 — Local DNS domain
+
+**Goal:** let the operator declare the local DNS suffix the charm owns, and stop
+touching `dns.domain.name` when they do not.
+
+**Reference:** [ADR-0006 §2.12](adr/0006-configuration-surface.md),
+[snap-constraints §7.2.3](snap-constraints.md)
+
+**Deliverables**
+
+- `local-domain` string config option in `charmcraft.yaml` (default `""`), with
+  pydantic normalisation and validation in `src/pihole_config.py`: empty means
+  unmanaged, a non-empty value is a lowercase DNS domain (one trailing dot
+  stripped, 1–253 characters, labels 1–63 characters), anything else blocks the
+  unit via `load_config(errors="blocked")`.
+- `LOCAL_DOMAIN_KEY` (`dns.domain.name`), the `local_domain` fact, intent field,
+  and drift entry in `src/pihole_state.py`; `Pihole.local_domain()` reads the key
+  from `pihole.toml` in `src/pihole.py`. Reconciles through the existing
+  `SetFTLConfig` path — no new outcome (ADR-0006 §2.12).
+
+**Tests**
+
+- Pure: `tests/unit/test_pihole_config.py` accepts valid names and rejects
+  uppercase, whitespace, empty labels, leading/trailing hyphens, over-long
+  labels and names, underscores, URLs, and non-ASCII, naming `local-domain`.
+- Pure: `tests/unit/test_pihole_state.py` asserts a set intent with drifted
+  state emits `SetFTLConfig` for `dns.domain.name`, a matching state is
+  converged, unmanaged intent never emits the key, and `fetch` populates the
+  fact.
+- Workload: `tests/unit/test_pihole.py` asserts `local_domain()` reads the key
+  from `pihole.toml`, returns `None` when the key is absent from a readable
+  file, and returns `None` when `pihole.toml` itself is missing.
+- Charm: `tests/unit/test_charm.py` asserts `local-domain=home.arpa` flows to
+  `apply_ftl_config`, an invalid value leaves the unit `BlockedStatus` naming
+  the option, and an unset option never sends the key to the workload.
+
+**Acceptance**
+
+- [x] `tox -e lint,static,unit` green; `tox -e flaplint` shows no new
+      high-confidence findings.
+- [x] `tests/unit/test_pihole_config.py` and `tests/unit/test_pihole_state.py`
+      prove the validation matrix, drift, convergence when equal, and the
+      unmanaged no-emission path.
+- [x] `tests/unit/test_pihole.py` proves `local_domain()` reads `pihole.toml`
+      and returns `None` both when the key is absent and when the file is
+      missing; `tests/unit/test_charm.py` proves the option maps into intent,
+      an invalid value blocks naming `local-domain`, and an unset option sends
+      no key.
+- [x] Integration — `test_local_domain.py` green on an LXD model on
+      2026-12-16, reading `dns.domain.name` back from `pihole.toml` and proving
+      the in-place restart through systemd `MainPID`, `FTL.log`, and `cli_pw`.
+      The default suite was not green in a single run: the first run was green
+      for `test_actions_and_diagnostics`, `test_config`, `test_cos_agent`, and
+      the unmarked `test_dhcp` test (`-m "not dhcp"` excludes the DHCP-marked
+      one), then stopped at a `test_lifecycle` `exec --machine 1` timeout on a
+      newly added machine. `test_lifecycle` and `test_tls` each needed a rerun
+      after a first-run stall on a new machine; both then passed on rerun.
+- [x] `charm-reviewer` clean — closure audit found nothing blocking.
 
 ---
 
