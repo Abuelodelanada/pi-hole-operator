@@ -4,7 +4,7 @@ description: >-
   or opening a PR. Read-only: reports findings, never edits. Invoke after
   writing or changing anything under src/, tests/, or charmcraft.yaml.
 mode: subagent
-model: openrouter/z-ai/glm-5.3
+model: openrouter/z-ai/glm-5.4
 temperature: 0.1
 color: '#3498DB'
 permission:

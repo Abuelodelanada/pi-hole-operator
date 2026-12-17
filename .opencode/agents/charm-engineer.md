@@ -5,7 +5,7 @@ description: >-
   core / imperative shell split, and writes tests alongside code. Invoke when
   the question is "build this", not "how should this be shaped".
 mode: all
-model: openrouter/deepseek/deepseek-v4-pro
+model: openrouter/deepseek/deepseek-v4.1-flash-1214
 temperature: 0.1
 color: '#2ECC71'
 ---
