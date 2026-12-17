@@ -226,3 +226,12 @@ config:
         DHCP subnet netmask, dotted-quad only (e.g. 255.255.255.0;
         prefix-length forms like 24 are rejected). Required when
         dhcp-enabled is true.
+    local-domain:
+      type: string
+      default: ""
+      description: |
+        The local DNS domain the charm manages (e.g. lan or home.arpa).
+        Empty means the charm does not manage dns.domain.name. Must be a
+        lowercase DNS domain (letters, digits, hyphens). Changing it
+        restarts the DNS resolver briefly and does not rewrite existing
+        local DNS records, CNAMEs, or DHCP hostnames.

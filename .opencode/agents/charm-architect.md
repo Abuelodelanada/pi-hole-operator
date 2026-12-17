@@ -5,7 +5,7 @@ description: >-
   and the testing/release strategy. Invoke when the question is "how should this
   charm be shaped" rather than "what does this line of code do".
 mode: all
-model: openrouter/z-ai/glm-5.3
+model: openrouter/z-ai/glm-5.4
 temperature: 0.1
 color: '#F39C12'
 ---

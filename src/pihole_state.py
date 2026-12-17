@@ -133,6 +133,11 @@ TLS_VERIFY_TIMEOUT = 30.0
 restart.
 """
 
+# -- Local DNS domain. See ADR-0006 §2.12. ----------------------------
+
+LOCAL_DOMAIN_KEY = "dns.domain.name"
+"""The FTL config key that names the local DNS domain."""
+
 # -- Exporter constants. See ADR-0008 §2.2. ---------------------------
 
 EXPORTER_SNAP_NAME = "pihole-exporter"
@@ -400,6 +405,7 @@ class SnapPresent:
     machine_ipv4_addresses: frozenset[str] | None
     tls_cert_path: str | None
     tls_charm_pem_digest: str | None
+    local_domain: str | None
     exporter: ExporterState = ExporterAbsent()
 
 
@@ -423,6 +429,7 @@ class PiholeIntent:
     gravity_schedule: str | None = None
     dhcp_enabled: bool = False
     dhcp_pool: DhcpPool | None = None
+    local_domain: str | None = None
     tls: TLSIntent = TLSOff()
     exporter_needed: bool = False
 
@@ -860,6 +867,13 @@ class PiholeFacts(Protocol):
         """
         ...
 
+    def local_domain(self) -> str | None:
+        """The configured ``dns.domain.name`` value from pihole.toml.
+
+        None when the file cannot answer.
+        """
+        ...
+
     # -- Exporter facts. -----------------------------------------------
 
     def exporter_revision(self) -> str | None:
@@ -944,6 +958,7 @@ def fetch(pihole: PiholeFacts, admin_password: str) -> PiholeState:
         machine_ipv4_addresses=pihole.machine_ipv4_addresses(),
         tls_cert_path=pihole.tls_cert_path(),
         tls_charm_pem_digest=pihole.tls_charm_pem_digest(),
+        local_domain=pihole.local_domain(),
         exporter=ExporterAbsent()
         if exporter_revision is None
         else ExporterPresent(
@@ -1193,6 +1208,8 @@ def _drifted_config(
         drifted.append(("ntp.sync.active", NTP_CLIENT_ACTIVE))
     if state.misc_nice != MISC_NICE:
         drifted.append(("misc.nice", MISC_NICE))
+    if intent.local_domain is not None and state.local_domain != intent.local_domain:
+        drifted.append((LOCAL_DOMAIN_KEY, intent.local_domain))
     return tuple(drifted)
 
 

@@ -65,9 +65,10 @@ its refresh is held".
 
 `PiholeIntent`: `admin_password` (declared `field(repr=False)` so the password
 cannot reach a log line through a `repr()`) plus the config values — the Stage 2
-set, `gravity_schedule`, and the Stage 7 DHCP pair (`dhcp_enabled`,
-`dhcp_pool`). `None` in an optional field means *not managed*: the charm never
-writes that key, and drift on it is not computed.
+set, `ntp_server_enabled`, `gravity_schedule`, the Stage 7 DHCP pair
+(`dhcp_enabled`, `dhcp_pool`), and the Stage 9 `local_domain`. `None` in an
+optional field means *not managed*: the charm never writes that key, and drift on
+it is not computed.
 
 What `charm.py` actually holds is `DeclaredIntent = NoIntentYet | PiholeIntent`.
 `NoIntentYet` is the follower case — no password minted yet, so there is nothing

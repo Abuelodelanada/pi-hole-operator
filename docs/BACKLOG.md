@@ -96,6 +96,13 @@ Ordered by estimated value — user impact against implementation risk.
 8. **Password rotation on a schedule** via `secret_rotate` — non-deferrable, so it
    needs its own handler. (ADR-0007)
 9. **`app_pwhash`** for non-2FA-aware API clients. No demand yet. (ADR-0007)
+10. **Local DNS naming options** — follow-up configuration for the local DNS
+    domain: static local A/AAAA records, local CNAMEs, DHCP hostname
+    reservations, conditional forwarding, and an extra-dnsmasq-lines escape
+    hatch. Deferred rather than added alongside `local-domain`, which is the
+    input all of them need. **Trigger:**
+    [Abuelodelanada/pi-hole-operator#20](https://github.com/Abuelodelanada/pi-hole-operator/issues/20)
+    (`local-domain`) has landed. (ADR-0006 §2.12)
 
 ## Accepted debt — reviewed, tracked, not blocking
 

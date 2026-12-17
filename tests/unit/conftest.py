@@ -142,6 +142,7 @@ def mock_pihole(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     mock.machine_ipv4_addresses.return_value = frozenset()
     mock.tls_cert_path.return_value = None
     mock.tls_charm_pem_digest.return_value = None
+    mock.local_domain.return_value = None
     mock.exporter_revision.return_value = None
     mock.exporter_pinned_revision.return_value = pihole_state.EXPORTER_SNAP_REVISIONS["amd64"]
     mock.exporter_active.return_value = False

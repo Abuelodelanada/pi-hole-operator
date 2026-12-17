@@ -827,6 +827,60 @@ def test_config_changed_with_listening_mode_flows_to_intent(
     )
 
 
+def test_config_changed_with_local_domain_flows_to_intent(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+):
+    # GIVEN a machine with local-domain set
+    state_in = dataclasses.replace(base_state, config={"local-domain": "home.arpa"})
+
+    # WHEN the config-changed event fires
+    ctx.run(ctx.on.config_changed(), state_in)
+
+    # THEN the intent carries the domain and it reaches apply_ftl_config
+    mock_pihole.apply_ftl_config.assert_called_once_with(
+        password=ADMIN_PASSWORD, config={"dns.domain.name": "home.arpa"}
+    )
+
+
+def test_invalid_local_domain_blocks_the_unit(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+):
+    # GIVEN a machine with an invalid local-domain value
+    state_in = dataclasses.replace(base_state, config={"local-domain": "LAN"})
+
+    # WHEN the config-changed event fires
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
+
+    # THEN the unit is Blocked naming the option, and nothing converged
+    assert isinstance(state_out.unit_status, testing.BlockedStatus)
+    assert "local-domain" in state_out.unit_status.message
+    mock_pihole.apply_ftl_config.assert_not_called()
+
+
+def test_unset_local_domain_never_sends_the_key(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+):
+    # GIVEN a machine whose pihole.toml holds a domain the operator did
+    # not ask the charm to manage
+    mock_pihole.local_domain.return_value = "lan"
+
+    # WHEN the config-changed event fires with local-domain unset
+    state_out = ctx.run(ctx.on.config_changed(), base_state)
+
+    # THEN the workload never receives dns.domain.name
+    assert state_out.unit_status == testing.ActiveStatus()
+    mock_pihole.apply_ftl_config.assert_not_called()
+
+
 def test_config_changed_with_ntp_enabled_applies_set_ntp_server(
     ctx: testing.Context[charm.PiholeCharm],
     base_state: testing.State,

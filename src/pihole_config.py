@@ -4,12 +4,16 @@ See ADR-0006 §2.1 and §2.9.
 """
 
 import ipaddress
+import re
 from enum import StrEnum
 from typing import TypedDict
 
 import pydantic
 
 import pihole_state
+
+_DOMAIN_LABEL = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
+"""One lowercase DNS label: 1-63 characters, no edge hyphens."""
 
 
 class ListeningMode(StrEnum):
@@ -48,6 +52,7 @@ class IntentFields(TypedDict):
     gravity_schedule: str | None
     dhcp_enabled: bool
     dhcp_pool: pihole_state.DhcpPool | None
+    local_domain: str | None
 
 
 class PiholeConfig(pydantic.BaseModel):
@@ -121,6 +126,16 @@ class PiholeConfig(pydantic.BaseModel):
             "prefix-length forms like 24 are rejected). Required when enabled."
         ),
     )
+    local_domain: str | None = pydantic.Field(
+        default=None,
+        description=(
+            "The local DNS domain the charm manages (e.g. lan or home.arpa). "
+            "Unset means the charm does not manage dns.domain.name. Must be a "
+            "lowercase DNS domain (letters, digits, hyphens). Changing it "
+            "restarts the DNS resolver briefly and does not rewrite existing "
+            "local DNS records, CNAMEs, or DHCP hostnames."
+        ),
+    )
 
     @pydantic.field_validator("upstream_dns", mode="before")
     @classmethod
@@ -144,6 +159,21 @@ class PiholeConfig(pydantic.BaseModel):
         """Accept empty string as None."""
         if value is None or value == "":
             return None
+        return value
+
+    @pydantic.field_validator("local_domain", mode="before")
+    @classmethod
+    def _normalise_local_domain(cls, value: str | None) -> str | None:
+        """Empty means unmanaged; validate a lowercase DNS domain."""
+        if value is None or value == "":
+            return None
+        original = value
+        if value.endswith("."):
+            value = value[:-1]
+        labels = value.split(".")
+        valid = 1 <= len(value) <= 253 and all(_DOMAIN_LABEL.fullmatch(label) for label in labels)
+        if not valid:
+            raise ValueError(f"local-domain ({original!r}) is not a valid lowercase DNS domain")
         return value
 
     @pydantic.model_validator(mode="after")
@@ -270,6 +300,7 @@ class PiholeConfig(pydantic.BaseModel):
                 if self.dhcp_enabled
                 else None
             ),
+            "local_domain": self.local_domain,
         }
 
 

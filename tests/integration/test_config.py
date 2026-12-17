@@ -13,50 +13,21 @@ from typing import cast
 
 import jubilant
 
-from tests.integration.conftest import APP_NAME, DEPLOY_TIMEOUT, settled
-
-FTL_SERVICE = "snap.pihole-by-rajannpatel.pihole-ftl.service"
-PIHOLE_TOML = "/var/snap/pihole-by-rajannpatel/current/etc/pihole/pihole.toml"
+from tests.integration.conftest import (
+    APP_NAME,
+    APPLIED,
+    DEPLOY_TIMEOUT,
+    NOOP,
+    PIHOLE_TOML,
+    ftl_pid,
+    logged,
+    settled,
+    toml_value,
+)
 
 UPSTREAMS = ("1.1.1.1", "9.9.9.9")
 """Two resolvers that really answer: a `dig` after the switch is the
 end-to-end evidence that the applied value is the one FTL uses."""
-
-
-def ftl_pid(juju: jubilant.Juju) -> str:
-    """The FTL daemon's PID, straight from systemd.
-
-    `MainPID` rather than `pgrep`: it is exact, and it is what changes
-    if and only if the service was restarted.
-    """
-    result = juju.exec(
-        f"systemctl show --property=MainPID --value {FTL_SERVICE}",
-        unit=f"{APP_NAME}/0",
-    )
-    pid = result.stdout.strip()
-    assert pid not in ("", "0"), "FTL is not running, so a PID comparison proves nothing"
-    return pid
-
-
-def logged(juju: jubilant.Juju, needle: str) -> int:
-    """How many times `needle` appears in this unit's whole log.
-
-    The PID cannot answer "did the charm re-apply?": a `PATCH
-    /api/config` never restarts FTL (ADR-0004 §6), so the PID is
-    stable whether or not a redundant PATCH was issued. The charm's own
-    log lines are the only observable that distinguishes them.
-    """
-    log = juju.cli("debug-log", "--replay", "--no-tail", "--include", f"{APP_NAME}/0")
-    return log.count(needle)
-
-
-# `pihole.apply_ftl_config` emits this only after the `pihole.toml`
-# read-back, so it counts applies that actually landed.
-APPLIED = "Applied FTL config"
-
-# `charm._apply` emits this once per outcome, so `Noop()` counts
-# reconciles that decided there was nothing to do.
-NOOP = "applying Noop()."
 
 
 def toml_upstreams(juju: jubilant.Juju) -> list[str]:
@@ -79,22 +50,6 @@ def toml_upstreams(juju: jubilant.Juju) -> list[str]:
     # A TOML array of strings really is one; the cast tells pyright
     # what isinstance cannot.
     return cast("list[str]", parsed)
-
-
-def toml_value(juju: jubilant.Juju, *path: str) -> object:
-    """Read one key out of `pihole.toml`, parsed as the charm does.
-
-    `grep` is the wrong tool twice over: FTL writes arrays across
-    lines, and it annotates a changed key inline
-    (`### CHANGED, default value was "LOCAL" ###`), so a substring
-    match tests a line carrying two values.
-    """
-    keys = "".join(f"[{key!r}]" for key in path)
-    script = (
-        f"import json, tomllib; print(json.dumps(tomllib.load(open('{PIHOLE_TOML}', 'rb')){keys}))"
-    )
-    result = juju.exec(f'python3 -c "{script}"', unit=f"{APP_NAME}/0")
-    return json.loads(result.stdout)
 
 
 def test_a_camelcase_key_lands_without_restarting_ftl(deployed: jubilant.Juju):
