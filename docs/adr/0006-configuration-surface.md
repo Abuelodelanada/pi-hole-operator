@@ -16,6 +16,7 @@
 
 **Amended:** 2026-09-22 — §2.9 gains the bounded bind wait: `WaitForDhcpBind` after the enable PATCH closes the window in which a status collection would sample 67 free and Block on a self-clearing gate.
 **Amended:** 2026-12-16 — §2.1 gains `local-domain`, and §2.12 records that it is managed only when set; empty means unmanaged.
+**Amended:** 2026-12-17 — §2.12 records that clearing `local-domain` leaves the value on the unit and that the status reports it, per [ADR-0005 §2.3](0005-status-semantics-and-failure-handling.md).
 **Related:** [ADR-0001: Charm Scope and Specification](0001-charm-scope-and-specification.md), [ADR-0004: FTL Configuration Mechanism](0004-ftl-configuration-mechanism.md), [ADR-0007: Admin Password Handling](0007-admin-password-handling.md), [ADR-0011: TLS Certificates for the Admin UI](0011-tls-certificates-for-the-admin-ui.md)
 
 ---
@@ -366,9 +367,12 @@ Rejected alternatives:
   drift indistinguishable from intent and prevent the charm from correcting it.
 
 Consequences: "no local domain" is not expressible through the option — empty
-means unmanaged, not disabled; each change of the domain restarts the DNS
-resolver in place; existing `dns.hosts`, CNAME records, and DHCP hostnames are
-not rewritten.
+means unmanaged, not disabled; clearing the option leaves the value on the unit,
+and when it is non-default or disabled the status reports it as an `Active`
+message naming the observed state and the available remedies
+([ADR-0005 §2.3](0005-status-semantics-and-failure-handling.md));
+each change of the domain restarts the DNS resolver in place; existing
+`dns.hosts`, CNAME records, and DHCP hostnames are not rewritten.
 
 ---
 

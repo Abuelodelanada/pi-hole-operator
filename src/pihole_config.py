@@ -130,10 +130,12 @@ class PiholeConfig(pydantic.BaseModel):
         default=None,
         description=(
             "The local DNS domain the charm manages (e.g. lan or home.arpa). "
-            "Unset means the charm does not manage dns.domain.name. Must be a "
-            "lowercase DNS domain (letters, digits, hyphens). Changing it "
-            "restarts the DNS resolver briefly and does not rewrite existing "
-            "local DNS records, CNAMEs, or DHCP hostnames."
+            "Empty means the charm does not manage dns.domain.name. Clearing "
+            "the option does not change the domain on the unit; set "
+            "local-domain=lan to restore FTL's default. Must be a lowercase "
+            "DNS domain (letters, digits, hyphens). Changing it restarts the "
+            "DNS resolver briefly and does not rewrite existing local DNS "
+            "records, CNAMEs, or DHCP hostnames."
         ),
     )
 

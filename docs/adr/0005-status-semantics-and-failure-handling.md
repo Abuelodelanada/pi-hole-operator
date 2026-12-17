@@ -8,6 +8,7 @@
 **Amended:** 2026-08-11 — added §2.9: raising is only safe before the resolved drop-in exists, which reorders install ahead of freeing port 53.
 **Amended:** 2026-08-08 — §2.7 retried `snap.SnapError`, which does not cover its sibling exceptions. Corrected to `snap.Error`.
 **Amended:** 2026-11-03 — the status mapping moved into the pure core (`status_plan`/`snap_check_status`) and the push channel is now `pihole_state.Blocked`.
+**Amended:** 2026-12-17 — §2.3 records the unmanaged non-default or disabled local domain as `Active` with a message naming the observed state and available remedies; `Blocked` and `Maintenance` still take precedence.
 **Related:** [ADR-0001: Charm Scope and Specification](0001-charm-scope-and-specification.md), [ADR-0003: Reconciler and Functional Core](0003-reconciler-and-functional-core.md), [ADR-0004: FTL Configuration Mechanism](0004-ftl-configuration-mechanism.md)
 
 ---
@@ -123,10 +124,14 @@ ops.BlockedStatus(
 | `snap set` read-back mismatch | `Blocked` via §2.4 | a retry reproduces the same silent drop |
 | FTL crash-looping on `EADDRINUSE` | `Blocked` | the launcher no longer pre-checks the port, so this needs intervention |
 | DNS answering, last gravity sync failed | **`Active` with a message** | the workload *is* offering its service, merely degraded |
+| DNS answering, a non-default or disabled local domain on the unit, `local-domain` empty | **`Active` with a message** naming the observed state and the available remedies (or that the option cannot disable a domain) | nothing is broken; the charm has merely stopped managing the key ([ADR-0006 §2.12](0006-configuration-surface.md)) |
 | DNS answering but the HTTP API is down | `Blocked` | the admin UI and the config path are both gone; a human must look |
 | daemon serving with `pwhash = ""` | `Blocked` | the config API is open to the network ([ADR-0007 §1.3](0007-admin-password-handling.md)). Should be unreachable by construction, but assert it |
 | snap store transient failure | **retry ~3× in-hook, then raise** | genuinely transient — but see §2.9, which constrains *when* raising is safe |
 | a bug in our own code | **let it raise** | it *is* an error; the traceback is the point |
+
+A `Blocked` or `Maintenance` status still wins over the unmanaged local-domain
+message.
 
 **The bias is toward Blocked, and the reason is specific rather than stylistic:
 keeping the unit removable is a correctness requirement.**

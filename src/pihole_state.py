@@ -138,6 +138,9 @@ restart.
 LOCAL_DOMAIN_KEY = "dns.domain.name"
 """The FTL config key that names the local DNS domain."""
 
+# FTL's default for `dns.domain.name` (snap-constraints §7.2.3).
+FTL_DEFAULT_LOCAL_DOMAIN = "lan"
+
 # -- Exporter constants. See ADR-0008 §2.2. ---------------------------
 
 EXPORTER_SNAP_NAME = "pihole-exporter"
@@ -1441,6 +1444,32 @@ def open_ports(intent: PiholeIntent) -> tuple[tuple[PortProtocol, int], ...]:
 # -- Status decisions. ------------------------------------------------
 
 
+def unmanaged_local_domain_message(
+    state: SnapPresent,
+    intent: PiholeIntent,
+) -> str | None:
+    """Name a non-default local domain the charm is not managing.
+
+    None when the intent manages the domain, the observed value is
+    unknown, or it already equals FTL's default. See ADR-0005 §2.3.
+    """
+    if intent.local_domain is not None:
+        return None
+    if state.local_domain is None or state.local_domain == FTL_DEFAULT_LOCAL_DOMAIN:
+        return None
+    if state.local_domain == "":
+        return (
+            "local DNS domain is disabled on the unit but not managed "
+            "(local-domain is empty); this option cannot disable a domain, and "
+            "local-domain=lan restores FTL's default"
+        )
+    return (
+        f'local DNS domain "{state.local_domain}" is set on the unit but not managed '
+        "(local-domain is empty); set local-domain to manage this key, or "
+        "local-domain=lan to restore FTL's default"
+    )
+
+
 def status_without_intent(failure: Blocked | None) -> Report:
     """Decide the status when nothing can be declared yet.
 
@@ -1489,6 +1518,10 @@ def status_plan(
         return Report(statuses=tuple(statuses))
 
     machine = _machine_status(state)
+    if isinstance(state, SnapPresent) and isinstance(machine, Active) and not machine.message:
+        note = unmanaged_local_domain_message(state, intent)
+        if note is not None:
+            machine = Active(message=note)
     statuses.append(machine)
     if isinstance(machine, Maintenance):
         return Report(statuses=tuple(statuses))

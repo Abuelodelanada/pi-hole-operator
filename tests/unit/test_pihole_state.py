@@ -1805,6 +1805,209 @@ def test_a_converged_machine_is_active_then_diagnoses():
     assert report == ReportThenDiagnose(statuses=(Active(),))
 
 
+# -- Stage 9 follow-up: unmanaged local domain status. -----------------
+
+UNMANAGED_DOMAIN_NOTE = (
+    'local DNS domain "pepito.lan" is set on the unit but not managed '
+    "(local-domain is empty); set local-domain to manage this key, or "
+    "local-domain=lan to restore FTL's default"
+)
+
+UNMANAGED_DISABLED_NOTE = (
+    "local DNS domain is disabled on the unit but not managed "
+    "(local-domain is empty); this option cannot disable a domain, and "
+    "local-domain=lan restores FTL's default"
+)
+
+
+def test_unmanaged_non_default_local_domain_reports_active_message():
+    # GIVEN an unmanaged intent and a non-default observed domain
+    state = converged(local_domain="pepito.lan")
+
+    # WHEN the status is decided
+    report = status_plan(state, INTENT, None)
+
+    # THEN the Active status carries the message naming both remedies
+    assert report == ReportThenDiagnose(statuses=(Active(message=UNMANAGED_DOMAIN_NOTE),))
+
+
+def test_unmanaged_disabled_local_domain_reports_active_message():
+    # GIVEN an unmanaged intent and a disabled observed domain
+    state = converged(local_domain="")
+
+    # WHEN the status is decided
+    report = status_plan(state, INTENT, None)
+
+    # THEN the Active status says the option cannot disable a domain
+    assert report == ReportThenDiagnose(statuses=(Active(message=UNMANAGED_DISABLED_NOTE),))
+
+
+def test_unmanaged_default_local_domain_is_plain_active():
+    # GIVEN an unmanaged intent and FTL's default domain observed
+    state = converged(local_domain="lan")
+
+    # WHEN the status is decided
+    report = status_plan(state, INTENT, None)
+
+    # THEN it is plain Active with no message
+    assert report == ReportThenDiagnose(statuses=(Active(),))
+
+
+def test_unmanaged_unknown_local_domain_is_plain_active():
+    # GIVEN an unmanaged intent and an unreadable observed domain
+    state = converged(local_domain=None)
+
+    # WHEN the status is decided
+    report = status_plan(state, INTENT, None)
+
+    # THEN it is plain Active with no message
+    assert report == ReportThenDiagnose(statuses=(Active(),))
+
+
+def test_managed_local_domain_never_reports_the_note():
+    # GIVEN an intent that manages a domain, even a different one
+    intent = PiholeIntent(admin_password=PASSWORD, local_domain="home.arpa")
+    state = converged(local_domain="pepito.lan")
+
+    # WHEN the status is decided
+    report = status_plan(state, intent, None)
+
+    # THEN the note does not appear
+    assert report == ReportThenDiagnose(statuses=(Active(),))
+
+
+def test_unmanaged_local_domain_note_yields_to_pushed_failure():
+    # GIVEN an unmanaged non-default domain and a pushed failure
+    state = converged(local_domain="pepito.lan")
+    failure = Blocked("pushed failure")
+
+    # WHEN the status is decided
+    report = status_plan(state, INTENT, failure)
+
+    # THEN the plan carries only the Blocked failure
+    assert report == Report(statuses=(failure,))
+
+
+def test_unmanaged_local_domain_note_yields_to_maintenance():
+    # GIVEN an unmanaged non-default domain while FTL is down
+    state = converged(local_domain="pepito.lan", ftl_enabled=False, ftl_active=False)
+
+    # WHEN the status is decided
+    report = status_plan(state, INTENT, None)
+
+    # THEN Maintenance wins over the note
+    assert report == Report(statuses=(Maintenance("starting the Pi-hole FTL daemon"),))
+
+
+def test_unmanaged_local_domain_note_yields_to_blocked_status():
+    # GIVEN an unmanaged non-default domain while the API is down
+    state = converged(local_domain="pepito.lan", api_ready=False)
+
+    # WHEN the status is decided
+    report = status_plan(state, INTENT, None)
+
+    # THEN Blocked wins over the note
+    assert report == ReportThenDiagnose(
+        statuses=(
+            Blocked(
+                "FTL is running but its HTTP API on port 80 is not answering; "
+                "check the webserver lines in FTL.log on the machine"
+            ),
+        )
+    )
+
+
+def test_unmanaged_local_domain_note_follows_dhcp_unservable_blocked():
+    # GIVEN unmanaged non-default domain and an unservable DHCP pool
+    state = converged(
+        local_domain="pepito.lan",
+        dhcp_active=False,
+        dhcp_pool=None,
+        machine_ipv4_addresses=frozenset({"10.0.0.1"}),
+    )
+
+    # WHEN the status is decided
+    report = status_plan(state, DHCP_INTENT, None)
+
+    # THEN the DHCP Blocked precedes the Active note
+    assert report == ReportThenDiagnose(
+        statuses=(
+            Blocked(dhcp_unservable_reason(state, DHCP_INTENT)),
+            Active(message=UNMANAGED_DOMAIN_NOTE),
+        )
+    )
+
+
+def test_unmanaged_local_domain_note_follows_dhcp_port_blocked():
+    # GIVEN unmanaged non-default domain and 67/udp taken, FTL up
+    state = converged(
+        local_domain="pepito.lan",
+        dhcp_active=False,
+        dhcp_pool=DHCP_POOL,
+        port67_free=False,
+        machine_ipv4_addresses=frozenset({"192.168.1.5"}),
+    )
+
+    # WHEN the status is decided
+    report = status_plan(state, DHCP_INTENT, None)
+
+    # THEN the DHCP port Blocked precedes the Active note
+    assert report == ReportThenDiagnose(
+        statuses=(
+            Blocked(dhcp_port_blocked_reason(state)),
+            Active(message=UNMANAGED_DOMAIN_NOTE),
+        )
+    )
+
+
+def test_unmanaged_local_domain_note_follows_tls_provider_error():
+    # GIVEN unmanaged non-default domain and a TLS provider error
+    intent = PiholeIntent(
+        admin_password=PASSWORD,
+        tls=TLSPending(provider_error="provider denied"),
+    )
+    state = converged(local_domain="pepito.lan")
+
+    # WHEN the status is decided
+    report = status_plan(state, intent, None)
+
+    # THEN the TLS Blocked precedes the Active note
+    assert report == ReportThenDiagnose(
+        statuses=(
+            Blocked("provider denied"),
+            Active(message=UNMANAGED_DOMAIN_NOTE),
+        )
+    )
+
+
+def test_unmanaged_local_domain_note_follows_tls_maintenance():
+    # GIVEN unmanaged non-default domain and a pending TLS certificate
+    intent = PiholeIntent(admin_password=PASSWORD, tls=TLSPending())
+    state = converged(local_domain="pepito.lan")
+
+    # WHEN the status is decided
+    report = status_plan(state, intent, None)
+
+    # THEN the TLS Maintenance precedes the Active note
+    assert report == ReportThenDiagnose(
+        statuses=(
+            Maintenance("waiting for a TLS certificate from the certificates provider"),
+            Active(message=UNMANAGED_DOMAIN_NOTE),
+        )
+    )
+
+
+def test_unmanaged_local_domain_note_keeps_diagnose_running():
+    # GIVEN an unmanaged non-default domain on an otherwise active unit
+    state = converged(local_domain="pepito.lan")
+
+    # WHEN the status is decided
+    report = status_plan(state, INTENT, None)
+
+    # THEN the note decorates Active and snap-check still runs
+    assert report == ReportThenDiagnose(statuses=(Active(message=UNMANAGED_DOMAIN_NOTE),))
+
+
 def test_snap_check_ok_adds_nothing():
     # GIVEN snap-check exit 0
     # WHEN it is mapped

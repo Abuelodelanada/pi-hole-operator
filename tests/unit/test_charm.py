@@ -881,6 +881,64 @@ def test_unset_local_domain_never_sends_the_key(
     mock_pihole.apply_ftl_config.assert_not_called()
 
 
+def test_unset_local_domain_with_non_default_reports_active_message(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+):
+    # GIVEN a machine with a non-default unmanaged domain
+    mock_pihole.local_domain.return_value = "pepito.lan"
+
+    # WHEN status is collected
+    state_out = ctx.run(ctx.on.update_status(), base_state)
+
+    # THEN the unit is Active carrying the note naming both remedies
+    assert isinstance(state_out.unit_status, ops.ActiveStatus)
+    assert state_out.unit_status.message == (
+        'local DNS domain "pepito.lan" is set on the unit but not managed '
+        "(local-domain is empty); set local-domain to manage this key, or "
+        "local-domain=lan to restore FTL's default"
+    )
+
+
+def test_unset_local_domain_with_default_is_plain_active(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+):
+    # GIVEN a machine holding FTL's default domain
+    mock_pihole.local_domain.return_value = "lan"
+
+    # WHEN status is collected
+    state_out = ctx.run(ctx.on.update_status(), base_state)
+
+    # THEN the unit is plain Active with no message
+    assert state_out.unit_status == testing.ActiveStatus()
+
+
+def test_snap_check_blocked_wins_over_unmanaged_local_domain_note(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+):
+    # GIVEN an unmanaged non-default domain and a failing snap-check
+    mock_pihole.local_domain.return_value = "pepito.lan"
+    mock_pihole.snap_check.return_value = pihole_state.SnapCheckConfigError(
+        output=("Pi-hole System Diagnostics\n\n[FAIL] network-bind (Disconnected)\n")
+    )
+
+    # WHEN status is collected
+    state_out = ctx.run(ctx.on.update_status(), base_state)
+
+    # THEN the snap-check Blocked wins and the note is not reported
+    assert isinstance(state_out.unit_status, testing.BlockedStatus)
+    assert "[FAIL] network-bind" in state_out.unit_status.message
+    assert "not managed" not in state_out.unit_status.message
+
+
 def test_config_changed_with_ntp_enabled_applies_set_ntp_server(
     ctx: testing.Context[charm.PiholeCharm],
     base_state: testing.State,
