@@ -565,6 +565,11 @@ the change left the systemd `MainPID` unchanged, added a new
 `Restarting FTL: dnsmasq config changed` line to `FTL.log`, and rotated
 `cli_pw` (§7.2.2).
 
+**Source-verified 2026-12-17 against FTL tag v6.7:** `dns.domain.name` defaults
+to `"lan"` (`src/config/config.c`, line 612), and FTL annotates a non-default
+value inline with `### CHANGED` in `pihole.toml` (`src/config/toml_writer.c`,
+line 137).
+
 ### 7.2.4 The API caps concurrent sessions at 16, and answers 429
 
 Verified 2026-08-07 on a live unit:

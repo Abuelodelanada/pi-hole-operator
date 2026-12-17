@@ -1,7 +1,7 @@
 # Implementation roadmap
 
 **Status:** Accepted — each stage's acceptance block records its own state
-**Last updated:** 2026-12-16
+**Last updated:** 2026-12-17
 **Audience:** `charm-engineer`
 
 Staged delivery plan for the charm specified in
@@ -698,6 +698,14 @@ touching `dns.domain.name` when they do not.
   and drift entry in `src/pihole_state.py`; `Pihole.local_domain()` reads the key
   from `pihole.toml` in `src/pihole.py`. Reconciles through the existing
   `SetFTLConfig` path — no new outcome (ADR-0006 §2.12).
+- Unmanaged non-default local-domain status: `FTL_DEFAULT_LOCAL_DOMAIN` and a
+  pure message helper in `src/pihole_state.py`; `status_plan` decorates a plain
+  `Active` with a message that depends on the observed value while `Blocked`
+  and `Maintenance` keep precedence: for a non-default domain the message names
+  the domain and both remedies; for a disabled (empty) domain it says the
+  option cannot disable a domain (ADR-0005 §2.3, ADR-0006 §2.12).
+  The option descriptions in `charmcraft.yaml` and `src/pihole_config.py` say
+  that clearing leaves the value and `local-domain=lan` restores FTL's default.
 
 **Tests**
 
@@ -714,6 +722,13 @@ touching `dns.domain.name` when they do not.
 - Charm: `tests/unit/test_charm.py` asserts `local-domain=home.arpa` flows to
   `apply_ftl_config`, an invalid value leaves the unit `BlockedStatus` naming
   the option, and an unset option never sends the key to the workload.
+- Status note: `tests/unit/test_pihole_state.py` and
+  `tests/unit/test_charm.py` prove the message appears only for an unmanaged
+  non-default or disabled domain (the disabled wording at state level), yields
+  to the DHCP and TLS `Blocked` and `Maintenance` statuses, and keeps
+  snap-check running; `tests/integration/test_local_domain.py` proves clearing
+  the option reports the message, keeps the value, and `local-domain=lan`
+  restores the default with no `CHANGED` annotation.
 
 **Acceptance**
 
@@ -736,7 +751,17 @@ touching `dns.domain.name` when they do not.
       one), then stopped at a `test_lifecycle` `exec --machine 1` timeout on a
       newly added machine. `test_lifecycle` and `test_tls` each needed a rerun
       after a first-run stall on a new machine; both then passed on rerun.
+- [x] `tests/unit/test_pihole_state.py` proves the unmanaged non-default note,
+      plain `Active` for the default and unknown domains, no note for managed
+      intent, and `Blocked`/`Maintenance` precedence; `tests/unit/test_charm.py`
+      proves the collected `ops.ActiveStatus` carries the message and
+      snap-check `Blocked` still wins.
+- [x] Integration — `test_clearing_managed_domain_reports_it_and_lan_restores_default`
+      in `tests/integration/test_local_domain.py` green on an LXD model on
+      2026-12-17.
 - [x] `charm-reviewer` clean — closure audit found nothing blocking.
+- [x] `charm-reviewer` clean for the unmanaged local-domain status follow-up —
+      closure audit found nothing blocking.
 
 ---
 

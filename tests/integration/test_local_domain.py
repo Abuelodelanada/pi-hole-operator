@@ -18,6 +18,7 @@ from tests.integration.conftest import (
     APPLIED,
     DEPLOY_TIMEOUT,
     NOOP,
+    PIHOLE_TOML,
     ftl_pid,
     logged,
     settled,
@@ -38,6 +39,29 @@ RESTART_REASON = "dnsmasq config changed"
 
 RESTART_TIMEOUT = 30
 DNS_TIMEOUT = 60
+
+
+def toml_key_line(juju: jubilant.Juju, section: str, key: str) -> str:
+    """Return the raw line for one key in pihole.toml."""
+    script = (
+        "import pathlib\n"
+        f"lines = pathlib.Path({PIHOLE_TOML!r}).read_text().splitlines()\n"
+        "start = next(\n"
+        "    i for i, line in enumerate(lines)\n"
+        f"    if line.strip() == {f'[{section}]'!r}\n"
+        ")\n"
+        "for line in lines[start + 1:]:\n"
+        "    stripped = line.strip()\n"
+        "    if stripped.startswith('['):\n"
+        "        break\n"
+        f"    if stripped.split('=', 1)[0].strip() == {key!r}:\n"
+        "        print(stripped)\n"
+        "        break\n"
+    )
+    result = juju.exec(f'python3 -c "{script}"', unit=f"{APP_NAME}/0")
+    line = result.stdout.strip()
+    assert line, f"{section} {key} is missing from pihole.toml"
+    return line
 
 
 def restart_lines(juju: jubilant.Juju) -> list[str]:
@@ -268,3 +292,36 @@ def test_invalid_local_domain_blocks_and_preserves_value(
     unit = status.apps[APP_NAME].units[f"{APP_NAME}/0"]
     assert unit.workload_status.current == "active"
     assert toml_value(deployed, "dns", "domain", "name") == CHANGED_DOMAIN
+
+
+def test_clearing_managed_domain_reports_it_and_lan_restores_default(
+    deployed: jubilant.Juju,
+):
+    # GIVEN a unit managed at home.arpa
+    deployed.config(APP_NAME, {"local-domain": LOCAL_DOMAIN})
+    deployed.wait(settled, timeout=DEPLOY_TIMEOUT)
+
+    # WHEN local-domain is cleared
+    deployed.config(APP_NAME, {"local-domain": ""})
+    status = deployed.wait(settled, timeout=DEPLOY_TIMEOUT)
+
+    # THEN the unit is active with a message naming the domain and
+    # that it is not managed, while pihole.toml keeps the domain
+    unit = status.apps[APP_NAME].units[f"{APP_NAME}/0"]
+    assert unit.workload_status.current == "active"
+    assert LOCAL_DOMAIN in unit.workload_status.message
+    assert "not managed" in unit.workload_status.message
+    assert toml_value(deployed, "dns", "domain", "name") == LOCAL_DOMAIN
+
+    # WHEN local-domain=lan is set
+    deployed.config(APP_NAME, {"local-domain": "lan"})
+    status = deployed.wait(settled, timeout=DEPLOY_TIMEOUT)
+
+    # THEN the message is gone, the value is lan, and no CHANGED
+    # annotation remains
+    unit = status.apps[APP_NAME].units[f"{APP_NAME}/0"]
+    assert unit.workload_status.current == "active"
+    assert "not managed" not in unit.workload_status.message
+    assert toml_value(deployed, "dns", "domain", "name") == "lan"
+    line = toml_key_line(deployed, "dns.domain", "name")
+    assert "CHANGED" not in line
