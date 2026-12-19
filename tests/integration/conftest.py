@@ -14,6 +14,7 @@ Juju-created container.
 import json
 import os
 import pathlib
+from typing import cast
 
 import jubilant
 import pytest
@@ -30,13 +31,17 @@ DEPLOY_TIMEOUT = 900
 
 FTL_SERVICE = "snap.pihole-by-rajannpatel.pihole-ftl.service"
 PIHOLE_TOML = "/var/snap/pihole-by-rajannpatel/current/etc/pihole/pihole.toml"
+FTL_LOG = "/var/snap/pihole-by-rajannpatel/common/var/log/pihole/FTL.log"
+CLI_PW = "/var/snap/pihole-by-rajannpatel/current/etc/pihole/cli_pw"
+RESTART_MARKER = "Restarting FTL:"
 
 
 def ftl_pid(juju: jubilant.Juju) -> str:
     """The FTL daemon's PID, straight from systemd.
 
-    `MainPID` rather than `pgrep`: it is exact, and it is what changes
-    if and only if the service was restarted.
+    `MainPID` rather than `pgrep`: it is exact. It changes only for a
+    service-level restart; an in-place FTL restart keeps it (ADR-0004
+    §5.7), so it is a guard, not a restart witness.
     """
     result = juju.exec(
         f"systemctl show --property=MainPID --value {FTL_SERVICE}",
@@ -50,10 +55,9 @@ def ftl_pid(juju: jubilant.Juju) -> str:
 def logged(juju: jubilant.Juju, needle: str) -> int:
     """How many times `needle` appears in this unit's whole log.
 
-    The PID cannot answer "did the charm re-apply?": a `PATCH
-    /api/config` never restarts FTL (ADR-0004 §6), so the PID is
-    stable whether or not a redundant PATCH was issued. The charm's own
-    log lines are the only observable that distinguishes them.
+    A `PATCH /api/config` may restart FTL in place (ADR-0004 §5.7),
+    so the PID cannot answer "did the charm re-apply?". The charm's
+    own log lines are the observable that distinguishes them.
     """
     log = juju.cli("debug-log", "--replay", "--no-tail", "--include", f"{APP_NAME}/0")
     return log.count(needle)
@@ -82,6 +86,68 @@ def toml_value(juju: jubilant.Juju, *path: str) -> object:
     )
     result = juju.exec(f'python3 -c "{script}"', unit=f"{APP_NAME}/0")
     return json.loads(result.stdout)
+
+
+def restart_lines(juju: jubilant.Juju) -> list[str]:
+    """The FTL.log lines where FTL reports restarting itself."""
+    script = (
+        "import json, pathlib; "
+        f"lines = pathlib.Path({FTL_LOG!r}).read_text(errors='replace').splitlines(); "
+        f"print(json.dumps([line for line in lines if {RESTART_MARKER!r} in line]))"
+    )
+    result = juju.exec(f'python3 -c "{script}"', unit=f"{APP_NAME}/0")
+    parsed: object = json.loads(result.stdout)
+    assert isinstance(parsed, list), f"FTL.log scan returned {parsed!r}"
+    return cast("list[str]", parsed)
+
+
+def cli_password(juju: jubilant.Juju) -> str:
+    """Read the snap's rotating CLI password from the unit."""
+    script = f"import pathlib; print(pathlib.Path({CLI_PW!r}).read_text().strip())"
+    result = juju.exec(f'python3 -c "{script}"', unit=f"{APP_NAME}/0")
+    password = result.stdout.strip()
+    assert password, "cli_pw is empty or missing"
+    return password
+
+
+def _patch_ftl_config_out_of_band(juju: jubilant.Juju, config: dict[str, object]) -> None:
+    """PATCH an FTL config subtree with the admin password."""
+    password = juju.run(f"{APP_NAME}/0", "get-admin-password").results["password"]
+    assert password
+    auth_body = repr({"password": password})
+    patch_body = repr({"config": config})
+    script = (
+        "import json, urllib.request\n"
+        "def call(method, path, body=None, sid=None):\n"
+        "    data = None if body is None else json.dumps(body).encode()\n"
+        "    req = urllib.request.Request(\n"
+        "        'http://127.0.0.1/api/' + path, data=data, method=method\n"
+        "    )\n"
+        "    req.add_header('Content-Type', 'application/json')\n"
+        "    if sid is not None:\n"
+        "        req.add_header('sid', sid)\n"
+        "    with urllib.request.urlopen(req) as resp:\n"
+        "        if resp.status == 204:\n"
+        "            return {}\n"
+        "        return json.load(resp)\n"
+        f"auth = call('POST', 'auth', {auth_body})\n"
+        "sid = auth['session']['sid']\n"
+        "try:\n"
+        f"    call('PATCH', 'config', {patch_body}, sid)\n"
+        "finally:\n"
+        "    call('DELETE', 'auth', None, sid)\n"
+    )
+    juju.exec(f'python3 -c "{script}"', unit=f"{APP_NAME}/0")
+
+
+def set_domain_out_of_band(juju: jubilant.Juju, domain: str) -> None:
+    """Set dns.domain.name through the FTL API, not charm config."""
+    _patch_ftl_config_out_of_band(juju, {"dns": {"domain": {"name": domain}}})
+
+
+def set_dns_hosts_out_of_band(juju: jubilant.Juju, hosts: list[str]) -> None:
+    """Set dns.hosts through the FTL API, not charm config."""
+    _patch_ftl_config_out_of_band(juju, {"dns": {"hosts": hosts}})
 
 
 def settled(status: jubilant.Status) -> bool:

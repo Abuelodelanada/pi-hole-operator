@@ -12,6 +12,7 @@ from collections.abc import Sequence
 
 import pytest
 
+from pihole_config import PiholeConfig
 from pihole_state import (
     API_READY_TIMEOUT,
     EXPORTER_SNAP_REVISIONS,
@@ -80,6 +81,7 @@ from pihole_state import (
     expected_exporter_drop_in,
     exporter_revision_for,
     fetch,
+    fetch_settled,
     in_pool_subnet,
     open_ports,
     password_problem,
@@ -123,6 +125,7 @@ def converged(**overrides: object) -> SnapPresent:
         tls_cert_path=None,
         tls_charm_pem_digest=None,
         local_domain=None,
+        dns_hosts=None,
     )
     return dataclasses.replace(state, **overrides)
 
@@ -145,6 +148,7 @@ class FactsStub:
     )
     password: AdminPasswordState = dataclasses.field(default_factory=PasswordAccepted)
     ready: bool = True
+    settled_ready: bool | None = None
     port53_free: bool = True
     port67_free_value: bool = True
     ntp: bool | None = False
@@ -164,6 +168,7 @@ class FactsStub:
     tls_path: str | None = None
     tls_digest: str | None = None
     local_domain_value: str | None = None
+    dns_hosts_value: tuple[str, ...] | None = None
     exporter_rev: str | None = None
     exporter_pinned: str | None = None
     exporter_active_value: bool = False
@@ -202,6 +207,13 @@ class FactsStub:
         self.reads.append("api_facts")
         self.passwords_offered.append(password)
         return APIFacts(admin_password=self.password, api_ready=self.ready)
+
+    def settled_api_facts(self, password: str) -> APIFacts:
+        """Classify the password and probe settled readiness."""
+        self.reads.append("settled_api_facts")
+        self.passwords_offered.append(password)
+        ready = self.ready if self.settled_ready is None else self.settled_ready
+        return APIFacts(admin_password=self.password, api_ready=ready)
 
     def port53_released(self) -> bool:
         """Report whether port 53 has been freed."""
@@ -287,6 +299,11 @@ class FactsStub:
         """Report the configured dns.domain.name value."""
         self.reads.append("local_domain")
         return self.local_domain_value
+
+    def dns_hosts(self) -> tuple[str, ...] | None:
+        """Report the configured dns.hosts sequence."""
+        self.reads.append("dns_hosts")
+        return self.dns_hosts_value
 
     def exporter_revision(self) -> str | None:
         """Report the installed exporter revision."""
@@ -551,6 +568,7 @@ def test_fetch_reads_every_fact_exactly_once():
         "connected_plugs",
         "dhcp_active",
         "dhcp_pool",
+        "dns_hosts",
         "dnssec_enabled",
         "exporter_revision",
         "ftl_status",
@@ -599,6 +617,49 @@ def test_fetch_reads_both_api_facts_in_one_go():
     # hook — spends slots the readiness poll needs.
     assert state == converged(admin_password=PasswordAccepted(), api_ready=False)
     assert facts.reads.count("api_facts") == 1
+
+
+def test_fetch_never_takes_the_settled_read_even_when_ftl_is_active():
+    # GIVEN FTL active with different answers from the two reads
+    facts = FactsStub(ready=False, settled_ready=True)
+
+    # WHEN the reconciler reads the world
+    state = fetch(facts, PASSWORD)
+
+    # THEN the single-shot answer is kept, without waiting for a restart
+    assert state == converged(api_ready=False)
+    assert "api_facts" in facts.reads
+    assert "settled_api_facts" not in facts.reads
+
+
+def test_fetch_settled_uses_settled_read_when_ftl_is_active():
+    # GIVEN FTL active and different answers from the two reads
+    facts = FactsStub(ready=False, settled_ready=True)
+
+    # WHEN status collection reads the world
+    state = fetch_settled(facts, PASSWORD)
+
+    # THEN the settled read wins
+    assert state == converged(api_ready=True)
+    assert "settled_api_facts" in facts.reads
+    assert "api_facts" not in facts.reads
+
+
+def test_fetch_settled_uses_single_shot_read_when_ftl_is_inactive():
+    # GIVEN FTL inactive and different answers from the two reads
+    facts = FactsStub(
+        ready=True,
+        settled_ready=False,
+        service=ServiceStatus(enabled=True, active=False),
+    )
+
+    # WHEN status collection reads the world
+    state = fetch_settled(facts, PASSWORD)
+
+    # THEN the single-shot read wins and no settled wait is attempted
+    assert state == converged(api_ready=True, ftl_active=False)
+    assert "api_facts" in facts.reads
+    assert "settled_api_facts" not in facts.reads
 
 
 def test_an_unknown_ntp_fact_passes_through_fetch_unchanged():
@@ -778,6 +839,129 @@ def test_fetch_populates_local_domain():
 
     # THEN the fact lands in the snapshot
     assert state == converged(local_domain="home.arpa")
+
+
+# -- Stage 9: local-dns-records drift. ---------------------------------
+
+RECORD = "192.168.1.10 host.lan"
+OTHER_RECORD = "192.168.1.11 other.lan"
+
+
+def test_managed_local_dns_records_with_absent_state_yields_set_ftl_config():
+    # GIVEN a managed record and a unit whose dns.hosts cannot answer
+    intent = PiholeIntent(admin_password=PASSWORD, local_dns_records=(RECORD,))
+    state = converged(dns_hosts=None)
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN the records are applied via the API
+    assert outcomes == (SetFTLConfig(password=PASSWORD, config=(("dns.hosts", (RECORD,)),)),)
+
+
+def test_managed_local_dns_records_with_different_state_yields_set_ftl_config():
+    # GIVEN a managed record and a different observed list
+    intent = PiholeIntent(admin_password=PASSWORD, local_dns_records=(RECORD,))
+    state = converged(dns_hosts=(OTHER_RECORD,))
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN the records are applied via the API
+    assert outcomes == (SetFTLConfig(password=PASSWORD, config=(("dns.hosts", (RECORD,)),)),)
+
+
+def test_managed_empty_local_dns_records_with_records_yields_set_ftl_config():
+    # GIVEN a managed empty list and a unit holding records
+    intent = PiholeIntent(admin_password=PASSWORD, local_dns_records=())
+    state = converged(dns_hosts=(RECORD,))
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN the records are cleared via the API
+    assert outcomes == (SetFTLConfig(password=PASSWORD, config=(("dns.hosts", ()),)),)
+
+
+def test_managed_empty_local_dns_records_with_no_records_is_converged():
+    # GIVEN a managed empty list and a unit holding no records
+    intent = PiholeIntent(admin_password=PASSWORD, local_dns_records=())
+    state = converged(dns_hosts=())
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN nothing happens
+    assert outcomes == (Noop(),)
+
+
+def test_matching_local_dns_records_is_converged():
+    # GIVEN a managed record equal to the observed list
+    intent = PiholeIntent(admin_password=PASSWORD, local_dns_records=(RECORD,))
+    state = converged(dns_hosts=(RECORD,))
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN nothing happens
+    assert outcomes == (Noop(),)
+
+
+def test_unmanaged_local_dns_records_never_emit_the_key():
+    # GIVEN unmanaged records and a unit holding records
+    state = converged(dns_hosts=(RECORD,))
+
+    # WHEN the plan is computed
+    outcomes = compute(state, INTENT)
+
+    # THEN no SetFTLConfig carries dns.hosts
+    assert outcomes == (Noop(),)
+    assert not any(
+        key == "dns.hosts"
+        for outcome in outcomes
+        if isinstance(outcome, SetFTLConfig)
+        for key, _ in outcome.config
+    )
+
+
+def test_fetch_populates_local_dns_records():
+    # GIVEN an installed machine whose pihole.toml holds records
+    facts = FactsStub(dns_hosts_value=(RECORD,))
+
+    # WHEN the world is read
+    state = fetch(facts, PASSWORD)
+
+    # THEN the tuple lands in the snapshot
+    assert state == converged(dns_hosts=(RECORD,))
+
+
+def test_local_domain_change_reexpands_short_records_in_one_patch():
+    # GIVEN home.arpa with a short record and a unit holding lan
+    config = PiholeConfig.model_validate(
+        {
+            "local_domain": "home.arpa",
+            "local_dns_records": "192.0.2.1 nas",
+        }
+    )
+    intent = PiholeIntent(admin_password=PASSWORD, **config.intent_fields())
+    state = converged(
+        local_domain="lan",
+        dns_hosts=("192.0.2.1 nas.lan",),
+    )
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN one SetFTLConfig carries both keys
+    assert outcomes == (
+        SetFTLConfig(
+            password=PASSWORD,
+            config=(
+                ("dns.domain.name", "home.arpa"),
+                ("dns.hosts", ("192.0.2.1 nas.home.arpa",)),
+            ),
+        ),
+    )
 
 
 def test_none_blocking_state_drifts():
@@ -1745,6 +1929,26 @@ def test_a_pushed_failure_stops_the_plan():
     assert report == Report(statuses=(failure,))
 
 
+def test_a_config_write_in_this_hook_returns_report():
+    # GIVEN a converged machine after a config write in this hook
+    # WHEN the status is decided
+    report = status_plan(converged(), INTENT, None, config_write_applied=True)
+
+    # THEN snap-check is deferred rather than racing the restart
+    assert report == Report(statuses=(Active(),))
+
+
+def test_a_config_write_does_not_overrule_a_pushed_failure():
+    # GIVEN a converged machine, a config write, and a pushed failure
+    failure = Blocked("pushed failure")
+
+    # WHEN the status is decided
+    report = status_plan(converged(), INTENT, failure, config_write_applied=True)
+
+    # THEN the pushed failure still wins
+    assert report == Report(statuses=(failure,))
+
+
 def test_an_absent_snap_is_maintenance_without_a_diagnostic():
     # GIVEN a machine with no snap
     # WHEN the status is decided
@@ -1797,9 +2001,9 @@ def test_a_running_daemon_without_an_api_blocks_then_diagnoses():
 
 
 def test_a_converged_machine_is_active_then_diagnoses():
-    # GIVEN a converged machine
+    # GIVEN a converged machine with no config write in this hook
     # WHEN the status is decided
-    report = status_plan(converged(), INTENT, None)
+    report = status_plan(converged(), INTENT, None, config_write_applied=False)
 
     # THEN it is Active, and snap-check runs
     assert report == ReportThenDiagnose(statuses=(Active(),))
@@ -2006,6 +2210,118 @@ def test_unmanaged_local_domain_note_keeps_diagnose_running():
 
     # THEN the note decorates Active and snap-check still runs
     assert report == ReportThenDiagnose(statuses=(Active(message=UNMANAGED_DOMAIN_NOTE),))
+
+
+# -- Stage 9: unmanaged local-dns-records status note. -----------------
+
+UNMANAGED_RECORDS_NOTE = (
+    "local DNS records are set on the unit but not managed "
+    "(local-dns-records is empty); setting local-dns-records replaces all "
+    "records on the unit; include any records you want to keep, or set "
+    "local-dns-records=[] to remove them"
+)
+
+
+def test_unmanaged_local_dns_records_reports_active_message():
+    # GIVEN an unmanaged intent and a unit holding records
+    state = converged(dns_hosts=(RECORD,))
+
+    # WHEN the status is decided
+    report = status_plan(state, INTENT, None)
+
+    # THEN the Active status carries the records note
+    assert report == ReportThenDiagnose(statuses=(Active(message=UNMANAGED_RECORDS_NOTE),))
+
+
+def test_unmanaged_empty_local_dns_records_is_plain_active():
+    # GIVEN an unmanaged intent and a unit holding no records
+    state = converged(dns_hosts=())
+
+    # WHEN the status is decided
+    report = status_plan(state, INTENT, None)
+
+    # THEN it is plain Active with no note
+    assert report == ReportThenDiagnose(statuses=(Active(),))
+
+
+def test_unmanaged_unknown_local_dns_records_is_plain_active():
+    # GIVEN an unmanaged intent and unreadable dns.hosts
+    state = converged(dns_hosts=None)
+
+    # WHEN the status is decided
+    report = status_plan(state, INTENT, None)
+
+    # THEN it is plain Active with no note
+    assert report == ReportThenDiagnose(statuses=(Active(),))
+
+
+def test_managed_local_dns_records_never_reports_the_note():
+    # GIVEN an intent that manages records, even a different list
+    intent = PiholeIntent(
+        admin_password=PASSWORD,
+        local_dns_records=(OTHER_RECORD,),
+    )
+    state = converged(dns_hosts=(RECORD,))
+
+    # WHEN the status is decided
+    report = status_plan(state, intent, None)
+
+    # THEN the records note does not appear
+    assert report == ReportThenDiagnose(statuses=(Active(),))
+
+
+def test_managed_empty_local_dns_records_never_reports_the_note():
+    # GIVEN an empty managed intent and records on the unit
+    intent = PiholeIntent(admin_password=PASSWORD, local_dns_records=())
+    state = converged(dns_hosts=(RECORD,))
+
+    # WHEN the status is decided
+    report = status_plan(state, intent, None)
+
+    # THEN the unmanaged records note does not appear
+    assert report == ReportThenDiagnose(statuses=(Active(),))
+
+
+def test_unmanaged_notes_compose_deterministically():
+    # GIVEN unmanaged non-default domain and records both present
+    state = converged(local_domain="pepito.lan", dns_hosts=(RECORD,))
+
+    # WHEN the status is decided
+    report = status_plan(state, INTENT, None)
+
+    # THEN domain note precedes records note, joined with "; "
+    assert report == ReportThenDiagnose(
+        statuses=(Active(message=f"{UNMANAGED_DOMAIN_NOTE}; {UNMANAGED_RECORDS_NOTE}"),)
+    )
+
+
+def test_unmanaged_local_dns_records_note_yields_to_maintenance():
+    # GIVEN unmanaged records while FTL is down
+    state = converged(dns_hosts=(RECORD,), ftl_enabled=False, ftl_active=False)
+
+    # WHEN the status is decided
+    report = status_plan(state, INTENT, None)
+
+    # THEN Maintenance wins over the note
+    assert report == Report(statuses=(Maintenance("starting the Pi-hole FTL daemon"),))
+
+
+def test_unmanaged_local_dns_records_note_yields_to_blocked():
+    # GIVEN unmanaged records while the API is down
+    state = converged(dns_hosts=(RECORD,), api_ready=False)
+
+    # WHEN the status is decided
+    report = status_plan(state, INTENT, None)
+
+    # THEN Blocked wins over the note
+    assert report == ReportThenDiagnose(
+        statuses=(
+            Blocked(
+                "FTL is running but its HTTP API on port 80 is not answering; "
+                "check the webserver lines in FTL.log on the machine"
+            ),
+        )
+    )
 
 
 def test_snap_check_ok_adds_nothing():

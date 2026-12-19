@@ -97,10 +97,9 @@ Ordered by estimated value — user impact against implementation risk.
    needs its own handler. (ADR-0007)
 9. **`app_pwhash`** for non-2FA-aware API clients. No demand yet. (ADR-0007)
 10. **Local DNS naming options** — follow-up configuration for the local DNS
-    domain: static local A/AAAA records, local CNAMEs, DHCP hostname
-    reservations, conditional forwarding, and an extra-dnsmasq-lines escape
-    hatch. Deferred rather than added alongside `local-domain`, which is the
-    input all of them need. **Trigger:**
+    domain: local CNAMEs, DHCP hostname reservations, conditional forwarding,
+    and an extra-dnsmasq-lines escape hatch. Deferred rather than added
+    alongside `local-domain`, which is the input all of them need. **Trigger:**
     [Abuelodelanada/pi-hole-operator#20](https://github.com/Abuelodelanada/pi-hole-operator/issues/20)
     (`local-domain`) has landed. (ADR-0006 §2.12)
 
@@ -148,6 +147,12 @@ worth doing:
   retained `network-control`/`firewall-control` capability matters.
 
 ## Deferred from ADRs
+
+- **A `dns_record` provider relation for local DNS records.** A `dns_record/v0`
+  interface specification exists in the charmlibs reference, but no requirer is
+  deployed here and local records stay as `local-dns-records` config.
+  **Trigger:** a charm that owns record registration and speaks `dns_record/v0`
+  is integrated with Pi-hole's deployment. (ADR-0006 §2.13)
 
 - **Extending ADR-0012's automated snap bump to the exporter snap.** The bump
   automation compares against `SNAP_REVISIONS` only; the new

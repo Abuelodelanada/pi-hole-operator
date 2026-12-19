@@ -37,6 +37,7 @@ from tests.unit.conftest import (
     FakeClock,
     FakeResponse,
     HttpReply,
+    SlowBlocking,
     api,
     http_error,
     write_cli_pw,
@@ -705,6 +706,68 @@ def test_a_shared_session_the_readiness_endpoint_refuses_is_not_a_verdict(
     assert fake.routes.count("DELETE auth") == 2
 
 
+def test_settled_facts_waits_for_readiness_to_return(
+    ftl: ftl_api.FTLApi,
+    snap_data: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    clock: FakeClock,
+):
+    # GIVEN a readiness endpoint silent once, then answering
+    write_pihole_toml(snap_data, pwhash=OLD_HASH)
+    write_cli_pw(snap_data, CLI_PW)
+    blocking = SlowBlocking(silent_looks=1)
+    api(monkeypatch, {**AUTH_OK, **LOGOUT_OK, "GET dns/blocking": blocking})
+
+    # WHEN the settled read runs
+    facts = ftl.settled_facts(PASSWORD)
+
+    # THEN it waits one poll interval and reports ready
+    assert facts == APIFacts(admin_password=PasswordAccepted(), api_ready=True)
+    assert clock.sleeps == [ftl_api.API_POLL_INTERVAL]
+
+
+def test_settled_facts_returns_not_ready_after_the_window(
+    ftl: ftl_api.FTLApi,
+    snap_data: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    clock: FakeClock,
+):
+    # GIVEN a readiness endpoint that never answers
+    write_pihole_toml(snap_data, pwhash=OLD_HASH)
+    write_cli_pw(snap_data, CLI_PW)
+    api(
+        monkeypatch,
+        {**AUTH_OK, **LOGOUT_OK, "GET dns/blocking": SlowBlocking(silent_looks=99)},
+    )
+
+    # WHEN the settled read runs
+    facts = ftl.settled_facts(PASSWORD)
+
+    # THEN it reports not ready once the window is spent
+    assert facts == APIFacts(admin_password=PasswordAccepted(), api_ready=False)
+    assert clock.now == ftl_api.API_RESTART_WINDOW
+
+
+def test_settled_facts_healthy_path_makes_one_probe_and_never_sleeps(
+    ftl: ftl_api.FTLApi,
+    snap_data: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    clock: FakeClock,
+):
+    # GIVEN a serving API
+    write_pihole_toml(snap_data, pwhash=OLD_HASH)
+    write_cli_pw(snap_data, CLI_PW)
+    fake = api(monkeypatch, {**AUTH_OK, **BLOCKING_OK, **LOGOUT_OK})
+
+    # WHEN the settled read runs
+    facts = ftl.settled_facts(PASSWORD)
+
+    # THEN it answers with one readiness probe and no sleep
+    assert facts == APIFacts(admin_password=PasswordAccepted(), api_ready=True)
+    assert [request.route for request in fake.requests].count("GET dns/blocking") == 1
+    assert clock.sleeps == []
+
+
 # -- Awaiting the API. ------------------------------------------------
 
 
@@ -840,33 +903,6 @@ class _RawResponse:
         return b"<html><body>Internal Server Error</body></html>"
 
 
-class SlowBlocking:
-    """A readiness endpoint that only answers after so many looks.
-
-    FTL reports its daemon active long before it serves, and answers
-    200 with a body that is not a blocking state in the meantime.
-    """
-
-    status = 200
-
-    def __init__(self, silent_looks: int) -> None:
-        self.silent_looks = silent_looks
-        self.looks = 0
-
-    def __enter__(self) -> SlowBlocking:
-        return self
-
-    def __exit__(self, *_: object) -> None:
-        return None
-
-    def read(self) -> bytes:
-        """Answer with a blocking state once the looks have gone by."""
-        self.looks += 1
-        if self.looks <= self.silent_looks:
-            return b'{"error": "still starting"}'
-        return b'{"blocking": "enabled", "timer": null}'
-
-
 class SettlingAuth:
     """A `urlopen` whose `/api/auth` refuses until FTL catches up.
 
@@ -897,6 +933,37 @@ class SettlingAuth:
             return FakeResponse(200, {"session": {"sid": SID}})
         if route == "DELETE auth":
             return FakeResponse(204, None)
+        return FakeResponse(200, {"blocking": "enabled", "timer": None})
+
+
+class FlakyPatch:
+    """A `urlopen` whose config PATCH fails a set number of times."""
+
+    def __init__(self, failures: int, *, failure: str = "urlerror") -> None:
+        self.failures = failures
+        self.failure = failure
+        self.patch_attempts = 0
+        self.routes: list[str] = []
+
+    def __call__(
+        self,
+        request: urllib.request.Request,
+        timeout: float | None = None,
+    ) -> HttpReply:
+        """Answer one request, failing PATCH until the count."""
+        route = f"{request.method} {request.full_url.split('/api/', 1)[1]}"
+        self.routes.append(route)
+        if route == "POST auth":
+            return FakeResponse(200, {"session": {"sid": SID}})
+        if route == "DELETE auth":
+            return FakeResponse(204, None)
+        if route == "PATCH config":
+            self.patch_attempts += 1
+            if self.patch_attempts <= self.failures:
+                if self.failure == "401":
+                    raise http_error(401, {"error": {"key": "unauthorized"}}).build()
+                raise urllib.error.URLError("connection refused")
+            return FakeResponse(200, {})
         return FakeResponse(200, {"blocking": "enabled", "timer": None})
 
 
@@ -938,6 +1005,7 @@ def test_apply_config_authenticates_with_the_admin_password(
     ftl: ftl_api.FTLApi,
     snap_data: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
+    clock: FakeClock,
 ):
     # GIVEN a reachable API — and no cli_pw on disk at all, because
     # config modification must not depend on the CLI credential
@@ -950,6 +1018,67 @@ def test_apply_config_authenticates_with_the_admin_password(
     # PATCH body is the nested tree the API expects, not flat keys
     assert fake.requests[0].body == {"password": PASSWORD}
     assert fake.requests[1].body == {"config": {"dns": {"blocking": {"active": True}}}}
+
+    # AND the healthy path never sleeps
+    assert clock.sleeps == []
+
+
+@pytest.mark.parametrize("failure", ["urlerror", "401"])
+def test_apply_config_retries_a_transient_write_failure(
+    ftl: ftl_api.FTLApi,
+    snap_data: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    clock: FakeClock,
+    failure: str,
+):
+    # GIVEN a PATCH that fails once during a restart window
+    fake = FlakyPatch(failures=1, failure=failure)
+    monkeypatch.setattr(ftl_api.urllib.request, "urlopen", fake)
+
+    # WHEN the config is applied
+    ftl.apply_config(PASSWORD, {"dns.blocking.active": True})
+
+    # THEN it retried once after the poll interval and succeeded
+    assert fake.patch_attempts == 2
+    assert clock.sleeps == [ftl_api.API_POLL_INTERVAL]
+
+
+def test_apply_config_gives_up_when_the_outage_exceeds_the_window(
+    ftl: ftl_api.FTLApi,
+    snap_data: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    clock: FakeClock,
+):
+    # GIVEN a PATCH that never succeeds
+    fake = FlakyPatch(failures=NEVER)
+    monkeypatch.setattr(ftl_api.urllib.request, "urlopen", fake)
+
+    # WHEN the config is applied
+    # THEN the error is raised once the bounded window runs out
+    with pytest.raises(ftl_api.APIUnavailableError, match="PATCH /api/config could not"):
+        ftl.apply_config(PASSWORD, {"dns.blocking.active": True})
+    assert fake.patch_attempts == 11
+    assert clock.now == ftl_api.API_RESTART_WINDOW
+
+
+def test_apply_config_does_not_retry_a_400(
+    ftl: ftl_api.FTLApi,
+    snap_data: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    clock: FakeClock,
+):
+    # GIVEN a PATCH rejected with 400
+    fake = api(
+        monkeypatch,
+        {**AUTH_OK, "PATCH config": http_error(400, {"error": {"hint": "bad"}})},
+    )
+
+    # WHEN the config is applied
+    # THEN the config error is raised immediately
+    with pytest.raises(ftl_api.APIConfigError):
+        ftl.apply_config(PASSWORD, {"dns.blocking.active": True})
+    assert [request.route for request in fake.requests].count("PATCH config") == 1
+    assert clock.sleeps == []
 
 
 def test_apply_config_wraps_an_unreachable_auth(
@@ -981,7 +1110,8 @@ def test_apply_config_reports_a_failed_auth_status(
     # drop there is no logout request either
     with pytest.raises(ftl_api.APIUnavailableError, match="HTTP 503"):
         ftl.apply_config(PASSWORD, {"dns.blocking.active": True})
-    assert [request.route for request in fake.requests] == ["POST auth"]
+    assert all(request.route == "POST auth" for request in fake.requests)
+    assert len(fake.requests) > 1
 
 
 def test_apply_config_wraps_an_unreachable_patch(

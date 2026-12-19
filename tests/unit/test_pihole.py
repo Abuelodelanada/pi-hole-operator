@@ -22,6 +22,7 @@ import pytest
 import tenacity
 from charmlibs import snap, systemd
 
+import ftl_api
 import pihole
 import pihole_state
 import resolved
@@ -31,6 +32,7 @@ from pihole_state import (
     APIFacts,
     PasswordAccepted,
     PasswordUnset,
+    PasswordUnverified,
     ServiceStatus,
     SnapCheckConfigError,
     SnapCheckOk,
@@ -53,6 +55,7 @@ from tests.unit.conftest import (
     FakeResponse,
     FakeRunner,
     FakeSnap,
+    SlowBlocking,
     api,
     http_error,
     write_cli_pw,
@@ -1238,6 +1241,47 @@ def test_both_api_facts_come_out_of_one_session(
     assert fake.requests[1].sid == SID
 
 
+def test_settled_api_facts_delegates_to_the_settled_read(
+    workload: pihole.Pihole,
+    snap_data: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    clock: FakeClock,
+):
+    # GIVEN a serving Pi-hole whose first readiness probe is silent
+    write_pihole_toml(snap_data, pwhash=OLD_HASH)
+    write_cli_pw(snap_data, CLI_PW)
+    api(
+        monkeypatch,
+        {**AUTH_OK, **LOGOUT_OK, "GET dns/blocking": SlowBlocking(silent_looks=1)},
+    )
+
+    # WHEN the settled API facts are read
+    facts = workload.settled_api_facts(PASSWORD)
+
+    # THEN the settled read waited and returned the ready answer
+    assert facts == APIFacts(admin_password=PasswordAccepted(), api_ready=True)
+    assert clock.sleeps == [ftl_api.API_POLL_INTERVAL]
+
+
+def test_the_reconciler_api_read_never_sleeps_when_the_api_is_down(
+    workload: pihole.Pihole,
+    snap_data: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    clock: FakeClock,
+):
+    # GIVEN a serving Pi-hole whose API is not answering at all
+    write_pihole_toml(snap_data, pwhash=OLD_HASH)
+    write_cli_pw(snap_data, CLI_PW)
+    api(monkeypatch, {})
+
+    # WHEN the reconciler takes its single-shot read
+    facts = workload.api_facts(PASSWORD)
+
+    # THEN it does not spend the restart window waiting
+    assert facts == APIFacts(admin_password=PasswordUnverified(), api_ready=False)
+    assert clock.sleeps == []
+
+
 def test_awaiting_the_api_returns_as_soon_as_it_answers(
     workload: pihole.Pihole,
     snap_data: pathlib.Path,
@@ -1661,6 +1705,31 @@ def test_apply_ftl_config_upstreams_round_trip(
     workload.apply_ftl_config(PASSWORD, {"dns.upstreams": ("1.1.1.1", "9.9.9.9")})
 
     # THEN the read-back passes — the TOML matches
+
+
+def test_apply_ftl_config_dns_hosts_round_trip(
+    workload: pihole.Pihole,
+    snap_data: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # GIVEN a Pi-hole whose TOML holds the applied hosts list
+    write_cli_pw(snap_data, CLI_PW)
+    write_pihole_toml(
+        snap_data,
+        raw=('[dns]\nhosts = ["192.0.2.10 alpha.home.arpa", "2001:db8::10 beta.home.arpa"]\n'),
+    )
+    api(
+        monkeypatch,
+        {**AUTH_OK, **LOGOUT_OK, "PATCH config": FakeResponse(200, {})},
+    )
+
+    # WHEN dns.hosts is applied as a tuple
+    workload.apply_ftl_config(
+        PASSWORD,
+        {"dns.hosts": ("192.0.2.10 alpha.home.arpa", "2001:db8::10 beta.home.arpa")},
+    )
+
+    # THEN the read-back passes — the TOML list matches the tuple
 
 
 def test_apply_ftl_config_upstreams_mismatch(
@@ -3545,6 +3614,67 @@ def test_local_domain_missing_toml_is_none(workload: pihole.Pihole):
     # GIVEN no pihole.toml
     # WHEN the fact is read
     result = workload.local_domain()
+
+    # THEN it is None
+    assert result is None
+
+
+def test_dns_hosts_reads_list_from_toml(workload: pihole.Pihole, snap_data: pathlib.Path):
+    """dns_hosts turns a TOML list of strings into a tuple."""
+    # GIVEN a pihole.toml with two custom host records
+    write_pihole_toml(
+        snap_data,
+        raw=('[dns]\nhosts = ["192.168.1.10 host.lan", "2001:db8::10 host6.lan"]\n'),
+    )
+
+    # WHEN the fact is read
+    result = workload.dns_hosts()
+
+    # THEN the tuple preserves order
+    assert result == ("192.168.1.10 host.lan", "2001:db8::10 host6.lan")
+
+
+def test_dns_hosts_absent_is_none(workload: pihole.Pihole, snap_data: pathlib.Path):
+    """dns_hosts returns None when dns.hosts is absent."""
+    # GIVEN a readable pihole.toml without dns.hosts
+    write_pihole_toml(snap_data, raw="[dns]\nupstreams = []\n")
+
+    # WHEN the fact is read
+    result = workload.dns_hosts()
+
+    # THEN it is None
+    assert result is None
+
+
+def test_dns_hosts_missing_toml_is_none(workload: pihole.Pihole):
+    """dns_hosts returns None when pihole.toml does not exist."""
+    # GIVEN no pihole.toml
+    # WHEN the fact is read
+    result = workload.dns_hosts()
+
+    # THEN it is None
+    assert result is None
+
+
+def test_dns_hosts_not_a_list_is_none(workload: pihole.Pihole, snap_data: pathlib.Path):
+    """dns_hosts returns None when dns.hosts is not a list."""
+    # GIVEN a pihole.toml where dns.hosts is a string
+    write_pihole_toml(snap_data, raw='[dns]\nhosts = "192.168.1.10 host.lan"\n')
+
+    # WHEN the fact is read
+    result = workload.dns_hosts()
+
+    # THEN it is None
+    assert result is None
+
+
+def test_dns_hosts_non_string_member_is_none(workload: pihole.Pihole, snap_data: pathlib.Path):
+    """dns_hosts returns None when a list member is not a string."""
+    # GIVEN a pihole.toml where a hosts member is an integer
+    write_pihole_toml(snap_data, raw="[dns]\nhosts = [123]\n")
+
+    # WHEN the fact is read
+    result = workload.dns_hosts()
 
     # THEN it is None
     assert result is None

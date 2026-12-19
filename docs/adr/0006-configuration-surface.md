@@ -17,6 +17,10 @@
 **Amended:** 2026-09-22 — §2.9 gains the bounded bind wait: `WaitForDhcpBind` after the enable PATCH closes the window in which a status collection would sample 67 free and Block on a self-clearing gate.
 **Amended:** 2026-12-16 — §2.1 gains `local-domain`, and §2.12 records that it is managed only when set; empty means unmanaged.
 **Amended:** 2026-12-17 — §2.12 records that clearing `local-domain` leaves the value on the unit and that the status reports it, per [ADR-0005 §2.3](0005-status-semantics-and-failure-handling.md).
+**Amended:** 2026-12-17 — §2.1 gains `local-dns-records`, and §2.13 records whole-list ownership of `dns.hosts`, `[]` as managed empty, short-name expansion, and the exact-entry duplicate rule.
+**Amended:** 2026-12-18 — §2.12 and §2.13 normalise names to lowercase after rejecting non-ASCII input instead of rejecting uppercase; §2.12 records that changing `local-domain` re-expands short names in `local-dns-records` and clearing it blocks while short names remain.
+**Amended:** 2026-12-18 — §2.3 corrected: `ntp.sync.active` carries `FLAG_RESTART_FTL`, so changing it restarts FTL in place ([ADR-0004 §5.7](0004-ftl-configuration-mechanism.md)).
+**Amended:** 2026-12-18 — §2.1 types `local-domain` as a DNS domain normalised to lowercase; §2.13 records that setting `local-dns-records` replaces every `dns.hosts` entry on the unit, including hand-added ones.
 **Related:** [ADR-0001: Charm Scope and Specification](0001-charm-scope-and-specification.md), [ADR-0004: FTL Configuration Mechanism](0004-ftl-configuration-mechanism.md), [ADR-0007: Admin Password Handling](0007-admin-password-handling.md), [ADR-0011: TLS Certificates for the Admin UI](0011-tls-certificates-for-the-admin-ui.md)
 
 ---
@@ -56,7 +60,8 @@ re-added.
 | `dhcp-range-end` | string (IPv4) | Same class as `dhcp-range-start`. See §2.9. |
 | `dhcp-router` | string (IPv4) | The gateway advertised to clients — deployment-local data, not placement. See §2.9. |
 | `dhcp-netmask` | string (dotted-quad IPv4) | Same class as `dhcp-range-start`; dotted-quad only, so the validator rejects prefix-length forms. The served subnet need not equal the unit's own — the unservable gate (see §2.9) is what stops a pool the machine cannot serve. See §2.9. |
-| `local-domain` | string (lowercase DNS domain) | No charm owns the local DNS suffix and no relation interface exists for it; a Juju space does not express a DNS suffix; an out-of-band `snap set` is not deployment shape — it is untracked configuration, and the charm needs the suffix as its own input for the local DNS naming follow-ups in [BACKLOG.md](../BACKLOG.md). Empty means unmanaged. See §2.12. |
+| `local-domain` | string (DNS domain, normalised to lowercase) | No charm owns the local DNS suffix and no relation interface exists for it; a Juju space does not express a DNS suffix; an out-of-band `snap set` is not deployment shape — it is untracked configuration, and the charm needs the suffix as its own input for the local DNS naming follow-ups in [BACKLOG.md](../BACKLOG.md). Empty means unmanaged. See §2.12. |
+| `local-dns-records` | string (one `<IP> <HOSTNAME>` per line) | Names of infrastructure no charm manages; no `dns_record` requirer is deployed here (see §2.13); a Juju space does not express records; out-of-band UI/API edits are undeclarative and lost on recreate. Empty means unmanaged; `[]` removes all records. See §2.13. |
 
 `pydantic` parses all of these via `self.load_config(PiholeConfig,
 errors="blocked")`. Dashes map to underscores automatically, `Field(alias=...)` is
@@ -100,7 +105,9 @@ kernel denies the clock change even with `time-control` connected (observed
 to adjust time during NTP sync: Insufficient permissions"*); on a VM, where
 the plug makes it work, it would compete with the host's own daemon. Applied
 through the same `PATCH /api/config` path as every other key
-([ADR-0004](0004-ftl-configuration-mechanism.md)), so no restart is involved.
+([ADR-0004](0004-ftl-configuration-mechanism.md)); changing it restarts FTL in
+place because `ntp.sync.active` carries `FLAG_RESTART_FTL`, and the client
+tolerates the transient outage ([ADR-0004 §5.7](0004-ftl-configuration-mechanism.md)).
 The README documents this divergence alongside the server's.
 
 **Extended 2026-12-02 — niceness joins them.** FTL raises its own priority to
@@ -340,14 +347,21 @@ model that set it — the §1 irreversibility that governs the whole surface.
 `local-domain` is a string, default empty. Empty (`""`) means **unmanaged**: the
 charm neither reads `dns.domain.name` for intent nor writes it, so deployments
 that do not set the option keep whatever value the file holds. A non-empty value
-must be a lowercase DNS domain (letters, digits, hyphens; labels of 1–63
-characters, name of at most 253 after stripping one trailing dot), validated by
-pydantic so an invalid value blocks the unit. When set, the charm owns
-`dns.domain.name` through the existing FTL-API config path, and drift is
-reconciled like any other optional key. FTL applies the key itself, so no
-separate restart outcome is needed — see
+is a DNS domain (letters, digits, hyphens; labels of 1–63 characters, name of at
+most 253 after stripping one trailing dot): non-ASCII input is rejected before
+lowercasing, then letters are converted to lowercase, and pydantic validates the
+result so an invalid value blocks the unit. Input is normalised rather than
+rejected because DNS names are case-insensitive; the charm sends the lowercase
+form, so the read-back stays exact, and accepting more input is
+backwards-compatible. When set, the charm owns `dns.domain.name` through the
+existing FTL-API config path, and drift is reconciled like any other optional
+key. FTL applies the key itself, so no separate restart outcome is needed — see
 [snap-constraints §7.2.3](../snap-constraints.md) for the in-place re-exec
-behaviour.
+behaviour. Changing `local-domain` restarts the DNS resolver briefly and
+re-expands short hostnames in `local-dns-records`; records, CNAMEs and DHCP
+hostnames set outside the charm are not rewritten. Clearing `local-domain` while
+`local-dns-records` has short hostnames blocks the unit until those records use
+full names.
 
 Approach (A), chosen: manage `dns.domain.name` through the existing FTL-API
 config path only when `local-domain` is non-empty; empty leaves it unmanaged.
@@ -371,8 +385,49 @@ means unmanaged, not disabled; clearing the option leaves the value on the unit,
 and when it is non-default or disabled the status reports it as an `Active`
 message naming the observed state and the available remedies
 ([ADR-0005 §2.3](0005-status-semantics-and-failure-handling.md));
-each change of the domain restarts the DNS resolver in place; existing
-`dns.hosts`, CNAME records, and DHCP hostnames are not rewritten.
+each change of the domain restarts the DNS resolver in place and re-expands
+short hostnames in `local-dns-records`; records, CNAMEs and DHCP hostnames set
+outside the charm are not rewritten.
+
+### 2.13 `local-dns-records` owns the whole `dns.hosts` list
+
+`local-dns-records` is a multiline string, default empty. One record per
+non-blank line as `<IP> <HOSTNAME>`; the charm validates each line (an address
+canonicalised by `ipaddress.ip_address`, one hostname under the same label rule
+as `local-domain`) and stores it with a single space. Hostnames are rejected
+before lowercasing if non-ASCII, then converted to lowercase; DNS names are
+case-insensitive, the charm sends the lowercase form so the read-back stays
+exact, and accepting more input is backwards-compatible. Empty means
+**unmanaged**: the charm neither reads `dns.hosts` for intent nor writes it.
+The literal `[]` means **managed empty**, removing every record. When set, the
+charm owns `dns.hosts` as a whole list through the existing FTL-API config
+path: setting the option replaces every `dns.hosts` entry on the unit,
+including entries added by hand. FTL rewrites its custom HOSTS file without
+restarting ([snap-constraints §7.2.9](../snap-constraints.md)). A short hostname
+(no dot) is expanded with `local-domain` when that option is set and is invalid
+without it; a single label ending in a dot (`nas.`) is rejected rather than
+expanded, while a dotted name ending in a dot (`nas.lan.`) is accepted with the
+trailing dot stripped. Duplicate rejection is by exact entry — same canonical
+address and same hostname — so a host can carry both its IPv4 and IPv6 records.
+Rejecting the same hostname with different addresses would forbid exactly that
+dual-stack case.
+
+Rejected alternatives:
+
+- **A `dns_record` provider relation.** A `dns_record/v0` interface
+  specification exists in the charmlibs reference, but it is record
+  registration and no requirer is deployed here. Deferred with a trigger in
+  [BACKLOG.md](../BACKLOG.md).
+- **Relying on records added by hand in the UI.** Undeclarative and lost when
+  the unit is recreated; the charm cannot reconcile drift or carry them across
+  a deployment.
+
+Consequences: clearing the option leaves the records on the unit and the status
+reports them ([ADR-0005 §2.3](0005-status-semantics-and-failure-handling.md));
+the charm's accepted set is a strict subset of FTL's hosts syntax: a single
+hostname per entry (FTL accepts several), hostnames under the lowercase label
+rule (within `valid_domain`), no comment or newline, and canonical addresses
+that parse with `inet_pton` (no IPv6 scope id).
 
 ---
 

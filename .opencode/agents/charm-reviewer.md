@@ -351,7 +351,9 @@ that touches `src/`, `charmcraft.yaml`, or `docs/` — do not wait to be asked.*
   evidence in a roadmap acceptance box and then nobody looks again. Two real
   instances from Stage 2, both of which reached a ticked box before being caught:
   an integration test asserting FTL's PID was unchanged to prove "no redundant
-  re-apply" — but a `PATCH` never restarts FTL, so the PID is stable either way;
+  re-apply" — but an in-place restart keeps `MainPID`, and unflagged keys never
+  change it, so the PID is stable either way (ADR-0004 §5.7 added
+  2026-12-18);
   and a revision test that accepted *any* revision present in `SNAP_REVISIONS`,
   so an amd64 unit running the arm64 build passed. Treat a vacuous **acceptance**
   test as Blocking, not as a nit. The repo's own standard is higher than "it

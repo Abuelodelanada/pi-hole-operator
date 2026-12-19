@@ -37,6 +37,8 @@ not manage (ADR-0004, amended 2026-09-05)."""
 
 API_TIMEOUT = 10.0
 API_POLL_INTERVAL = 3.0
+API_RESTART_WINDOW = 30.0
+"""Bound on a transient API outage such as FTL's in-place restart."""
 
 HTTP_OK = 200
 HTTP_UNAUTHORIZED = 401
@@ -387,17 +389,46 @@ class FTLApi:
             if session is not None:
                 self._logout(session.sid)
 
+    def settled_facts(self, password: str) -> APIFacts:
+        """Probe readiness until it answers or the restart window ends.
+
+        The healthy path makes one read and never sleeps. See
+        ADR-0004 §5.7.
+        """
+        deadline = self._monotonic() + API_RESTART_WINDOW
+        while True:
+            facts = self.facts(password)
+            if facts.api_ready or self._monotonic() >= deadline:
+                return facts
+            logger.debug("The Pi-hole API is not answering yet; waiting out the restart window.")
+            self._sleep(API_POLL_INTERVAL)
+
     def apply_config(self, password: str, mapping: Mapping[str, object]) -> None:
         """Apply FTL config keys in one PATCH, as an admin session.
 
-        A `cli_pw` session is read-only for config (snap-constraints
-        §7.2.8).
+        Retries the open-session, PATCH, logout unit while it raises
+        ``APIUnavailableError`` until the restart window ends. A 400 is
+        never retried. A `cli_pw` session is read-only for config
+        (snap-constraints §7.2.8).
 
         Raises:
             APIConfigError: FTL returned 400 with a hint.
             APIUnavailableError: The API could not be reached, or
-                returned an unexpected status.
+                returned an unexpected status, after the window ended.
         """
+        deadline = self._monotonic() + API_RESTART_WINDOW
+        while True:
+            try:
+                self._apply_config_once(password, mapping)
+                return
+            except APIUnavailableError:
+                if self._monotonic() >= deadline:
+                    raise
+                logger.debug("Config PATCH failed during an API outage; retrying.")
+                self._sleep(API_POLL_INTERVAL)
+
+    def _apply_config_once(self, password: str, mapping: Mapping[str, object]) -> None:
+        """Open an admin session, PATCH the config, and log out."""
         try:
             status, sid = self._authenticate(password)
         except APIUnavailableError as err:

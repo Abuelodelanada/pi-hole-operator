@@ -1,10 +1,10 @@
 """Configuration integration tests: config verified to have landed.
 
 The charm applies configuration through `PATCH /api/config`, which FTL
-applies **live**. So each test that changes a value also proves the
-daemon was not restarted — the PID is the evidence, because a restart
-on every config change would mean a DNS outage on every config change.
-Acceptance evidence for Stage 2 (docs/roadmap.md).
+applies live for some keys and by an in-place restart for keys flagged
+`FLAG_RESTART_FTL`. These tests verify the value lands in
+`pihole.toml` and, where relevant, that a converged reconcile changes
+nothing. Acceptance evidence for Stage 2 (docs/roadmap.md).
 """
 
 import json
@@ -19,8 +19,9 @@ from tests.integration.conftest import (
     DEPLOY_TIMEOUT,
     NOOP,
     PIHOLE_TOML,
-    ftl_pid,
+    cli_password,
     logged,
+    restart_lines,
     settled,
     toml_value,
 )
@@ -52,35 +53,27 @@ def toml_upstreams(juju: jubilant.Juju) -> list[str]:
     return cast("list[str]", parsed)
 
 
-def test_a_camelcase_key_lands_without_restarting_ftl(deployed: jubilant.Juju):
-    # GIVEN a converged unit and the PID it is serving DNS with
-    before = ftl_pid(deployed)
-
+def test_a_camelcase_key_lands(deployed: jubilant.Juju):
+    # GIVEN a converged unit
     # WHEN the listening mode is changed — the key `snap set` cannot
     # even express, because snapd rejects camelCase option names
     deployed.config(APP_NAME, {"dns-listening-mode": "ALL"})
-    deployed.wait(settled, timeout=DEPLOY_TIMEOUT)
+    deployed.wait(settled, error=jubilant.any_blocked, timeout=DEPLOY_TIMEOUT)
 
     # THEN the value is in `pihole.toml`, which is the only place that
-    # counts: FTL answers 200 for keys it silently ignores. Parsed and
-    # compared equal, because FTL annotates a changed key inline
-    # (`### CHANGED, default value was "LOCAL" ###`) and a substring
-    # match would be testing a line that carries two values.
+    # counts: FTL answers 200 for keys it silently ignores
     assert toml_value(deployed, "dns", "listeningMode") == "ALL"
 
-    # AND the daemon was never restarted. This is the whole reason
-    # ADR-0004 chose the API over `snap set`: config changes must not
-    # cost a DNS outage.
-    assert ftl_pid(deployed) == before
+    # AND DNS still answers
+    answer = deployed.exec("dig +short @127.0.0.1 example.com", unit=f"{APP_NAME}/0")
+    assert answer.stdout.strip()
 
 
 def test_upstream_dns_reaches_both_the_toml_and_resolution(deployed: jubilant.Juju):
     # GIVEN a converged unit
-    before = ftl_pid(deployed)
-
     # WHEN the upstream resolvers are changed
     deployed.config(APP_NAME, {"upstream-dns": ",".join(UPSTREAMS)})
-    deployed.wait(settled, timeout=DEPLOY_TIMEOUT)
+    deployed.wait(settled, error=jubilant.any_blocked, timeout=DEPLOY_TIMEOUT)
 
     # THEN both land in the TOML as a real array, in the operator's
     # order — the charm converts CSV to JSON and preserves the order,
@@ -92,27 +85,24 @@ def test_upstream_dns_reaches_both_the_toml_and_resolution(deployed: jubilant.Ju
     answer = deployed.exec("dig +short @127.0.0.1 example.com", unit=f"{APP_NAME}/0")
     assert answer.stdout.strip()
 
-    # AND still no restart
-    assert ftl_pid(deployed) == before
-
 
 def test_a_converged_machine_applies_nothing_and_restarts_nothing(
     deployed: jubilant.Juju,
 ):
     """Setting the same config twice costs nothing — box three.
 
-    Asserting on the PID alone would be vacuous: a PATCH never
-    restarts FTL, so the PID is stable whether the charm re-applied or
-    not. What has to be observed is that `compute` emitted no outcome
-    at all, and for that the witness is the charm's own log line.
+    The witnesses are the charm's own log line, an unchanged `cli_pw`,
+    and no new `Restarting FTL:` line: a PATCH may restart FTL in
+    place, so the PID alone proves nothing.
     """
     # GIVEN a real change, applied once and settled
     deployed.config(APP_NAME, {"blocking-enabled": False})
-    deployed.wait(settled, timeout=DEPLOY_TIMEOUT)
+    deployed.wait(settled, error=jubilant.any_blocked, timeout=DEPLOY_TIMEOUT)
     assert toml_value(deployed, "dns", "blocking", "active") is False
     applies_before = logged(deployed, APPLIED)
     noops_before = logged(deployed, NOOP)
-    pid_before = ftl_pid(deployed)
+    cli_before = cli_password(deployed)
+    restarts_before = restart_lines(deployed)
 
     # WHEN the same value is set again, and further reconciles are
     # driven by shortening the update-status interval — a config value
@@ -122,7 +112,7 @@ def test_a_converged_machine_applies_nothing_and_restarts_nothing(
     deployed.model_config({"update-status-hook-interval": "10s"})
     try:
         time.sleep(35)
-        deployed.wait(settled, timeout=DEPLOY_TIMEOUT)
+        deployed.wait(settled, error=jubilant.any_blocked, timeout=DEPLOY_TIMEOUT)
     finally:
         deployed.model_config({"update-status-hook-interval": "5m"})
 
@@ -135,7 +125,7 @@ def test_a_converged_machine_applies_nothing_and_restarts_nothing(
     # `(Noop(),)`, so no second PATCH was issued...
     assert logged(deployed, APPLIED) == applies_before
 
-    # ...and the daemon was never bounced. A charm that reapplied
-    # unconditionally would restart FTL on every update-status, which
-    # is a DNS outage every five minutes.
-    assert ftl_pid(deployed) == pid_before
+    # ...and FTL did not restart: no new Restarting FTL line, cli_pw
+    # unchanged
+    assert restart_lines(deployed) == restarts_before
+    assert cli_password(deployed) == cli_before

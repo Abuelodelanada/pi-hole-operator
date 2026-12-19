@@ -233,7 +233,22 @@ config:
         The local DNS domain the charm manages (e.g. lan or home.arpa).
         Empty means the charm does not manage dns.domain.name. Clearing
         the option does not change the domain on the unit; set
-        local-domain=lan to restore FTL's default. Must be a lowercase
-        DNS domain (letters, digits, hyphens). Changing it restarts the
-        DNS resolver briefly and does not rewrite existing local DNS
-        records, CNAMEs, or DHCP hostnames.
+        local-domain=lan to restore FTL's default. Must be a DNS domain
+        (letters, digits, hyphens); letters are converted to lowercase.
+        Changing it restarts the DNS resolver briefly and re-expands
+        short hostnames in local-dns-records; records, CNAMEs, and DHCP
+        hostnames set outside the charm are not rewritten. Clearing
+        local-domain while local-dns-records has short hostnames blocks
+        the unit until those records use full names.
+    local-dns-records:
+      type: string
+      default: ""
+      description: |
+        Local DNS A/AAAA records, one per line as '<IP> <HOSTNAME>'.
+        Empty means the charm does not manage dns.hosts; the literal []
+        removes all records. Setting this option replaces every dns.hosts
+        entry on the unit, including entries added by hand. A short
+        hostname (no dot) is expanded with local-domain when that option
+        is set and is invalid otherwise. Hostname letters are converted
+        to lowercase. Clearing the option does not change the records on
+        the unit.

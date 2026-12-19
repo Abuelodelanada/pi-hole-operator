@@ -125,6 +125,7 @@ def mock_pihole(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     mock.workload_version.return_value = VERSION
     mock.ftl_status.return_value = pihole_state.ServiceStatus(enabled=True, active=True)
     mock.api_facts.return_value = api_facts()
+    mock.settled_api_facts.return_value = api_facts()
     mock.admin_password_state.return_value = pihole_state.PasswordAccepted()
     mock.port53_released.return_value = True
     mock.port67_free.return_value = True
@@ -143,6 +144,7 @@ def mock_pihole(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     mock.tls_cert_path.return_value = None
     mock.tls_charm_pem_digest.return_value = None
     mock.local_domain.return_value = None
+    mock.dns_hosts.return_value = None
     mock.exporter_revision.return_value = None
     mock.exporter_pinned_revision.return_value = pihole_state.EXPORTER_SNAP_REVISIONS["amd64"]
     mock.exporter_active.return_value = False
@@ -451,6 +453,33 @@ class FakeResponse:
             # empty, and the client must not mistake that for JSON.
             return b""
         return json.dumps(self.payload).encode("utf-8")
+
+
+class SlowBlocking:
+    """A readiness endpoint that only answers after so many looks.
+
+    FTL reports its daemon active long before it serves, and answers
+    200 with a body that is not a blocking state in the meantime.
+    """
+
+    status = 200
+
+    def __init__(self, silent_looks: int) -> None:
+        self.silent_looks = silent_looks
+        self.looks = 0
+
+    def __enter__(self) -> SlowBlocking:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        return None
+
+    def read(self) -> bytes:
+        """Answer with a blocking state once the looks have gone by."""
+        self.looks += 1
+        if self.looks <= self.silent_looks:
+            return b'{"error": "still starting"}'
+        return b'{"blocking": "enabled", "timer": null}'
 
 
 @dataclasses.dataclass(frozen=True)

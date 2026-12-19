@@ -540,14 +540,14 @@ robust mechanism than assuming a port.
 host. **Verified: the value changes across `snap restart`.** Any code that
 authenticates against the API must re-read it on every use and must never cache it.
 
-### 7.2.3 `PATCH /api/config` does not restart FTL
+### 7.2.3 `PATCH /api/config` restarts FTL in place for flagged keys
 
-Verified: FTL's PID is unchanged after applying configuration twice. So writes via
-the API cause no DNS interruption and are idempotent for free — unlike `snap set`,
-which restarts whenever a value changes.
-
-Validation is good for values and types (`400` with a precise `hint`) and **absent
-for key names: an unknown key returns `200` and is silently ignored.**
+Verified: a `PATCH /api/config` that changes a key carrying
+`FLAG_RESTART_FTL` makes FTL re-exec itself in place; the systemd `MainPID`
+does not change and `cli_pw` rotates. Keys without the flag apply live, and a
+PATCH that changes nothing does not restart FTL. Validation is good for values
+and types (`400` with a precise `hint`) and **absent for key names: an unknown
+key returns `200` and is silently ignored.**
 
 **Source-verified 2026-12-16 against FTL tag v6.7:** a `PATCH /api/config`
 that changes a key flagged `FLAG_RESTART_FTL` makes FTL re-exec itself in place —
@@ -569,6 +569,23 @@ the change left the systemd `MainPID` unchanged, added a new
 to `"lan"` (`src/config/config.c`, line 612), and FTL annotates a non-default
 value inline with `### CHANGED` in `pihole.toml` (`src/config/toml_writer.c`,
 line 137).
+
+**Corrected 2026-12-18:** the original "PID unchanged after applying twice"
+observation misled: the first application changed a `FLAG_RESTART_FTL` key and
+restarted FTL in place, which keeps the PID, and the second changed nothing. The
+restart re-creates `cli_pw` (`create_cli_password()` from
+`src/webserver/webserver.c`). Of the keys the charm writes, these carry the flag
+at FTL tag v6.7 (`src/config/config.c`): `dns.upstreams`, `dns.listeningMode`,
+`dns.dnssec`, `dns.domain.name`, `ntp.sync.active`, `ntp.ipv4.active`,
+`ntp.ipv6.active`, `misc.nice`, `dhcp.start`, `dhcp.end`, `dhcp.router`,
+`dhcp.netmask`, `dhcp.active`, and `webserver.tls.cert`; `dns.blocking.active`
+and `dns.hosts` do not.
+
+**Measured 2026-12-18 on LXD, snap revision 1495:** across in-place restarts in
+`FTL.log`, `Restarting FTL:` to the new `FTL started on` line took 1.32–1.61 s,
+DNS listening on port 53 followed within 0.03 s, and the `Web server ports:`
+line followed within 0.02–0.20 s. No log line reliably marks API return; HTTP
+readiness is the only proof the endpoint answers again.
 
 ### 7.2.4 The API caps concurrent sessions at 16, and answers 429
 
@@ -651,6 +668,25 @@ The same PATCH with a session authenticated by the **admin password** returns
 - The 403 body is JSON with a `hint`, so it must not be parsed as "not JSON".
 - ADR-0004 §5.2 recorded `cli_pw` for the PATCH from the spike; this section is
   the corrected, re-verified fact.
+
+### 7.2.9 `dns.hosts` is a rewritable JSON list of host records
+
+**Source-verified 2026-12-17 against FTL tag v6.7:** `dns.hosts` is a
+`CONF_JSON_STRING_ARRAY` defaulting to an empty array, with no
+`FLAG_RESTART_FTL` (`src/config/config.c` lines 499–504). When it changes, the
+API handler rewrites the custom HOSTS file with `write_custom_list()` instead
+of restarting FTL (`src/api/config.c`, lines 813–815, 862–864, 1026–1028,
+1085–1087). Entries are validated by `validate_dns_hosts`
+(`src/config/validator.c`): `<IP> <HOSTNAME> [<HOSTNAME> ...]`, an address by
+`inet_pton`, hostnames by `valid_domain`; `#` starts a comment.
+`sanitize_dns_hosts` (`src/config/validator.c` at tag v6.7, lines 645–763)
+rewrites whitespace when the TOML is written, and FTL does not reorder the
+array. The charm's accepted set is a strict subset of what FTL accepts: a
+single hostname per entry (FTL accepts several), hostnames under the lowercase
+label rule (within `valid_domain`), no comment or newline, and canonical
+addresses that parse with `inet_pton` (no IPv6 scope id). The charm sends
+single-space entries, so its byte-for-byte read-back holds across that
+whitespace sanitisation.
 
 ### 7.3 `snap-check` exit codes
 
