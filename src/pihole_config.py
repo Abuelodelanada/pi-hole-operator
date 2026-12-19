@@ -81,7 +81,7 @@ def _parse_conditional_server(raw_server: str, line: str) -> str:
     rendered = str(address)
     if port_text is None:
         return rendered
-    if not port_text.isdigit():
+    if not port_text.isascii() or not port_text.isdigit():
         raise ValueError(
             f"conditional-forwarding line {line!r}: server port {port_text!r} must "
             "be digits from 1 to 65535"

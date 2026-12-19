@@ -1084,6 +1084,19 @@ def test_conditional_forwarding_rejects_invalid_server_port(port: str):
     assert "conditional-forwarding" in str(exc_info.value)
 
 
+def test_conditional_forwarding_rejects_non_ascii_digit_port():
+    # GIVEN a Unicode digit that str.isdigit accepts but int rejects
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate(
+            {"conditional_forwarding": "192.168.1.0/24,192.168.1.1#\u2075,lan"}
+        )
+
+    # THEN the port validation message names the option
+    message = str(exc_info.value)
+    assert "conditional-forwarding" in message
+    assert "digits from 1 to 65535" in message
+
+
 @pytest.mark.parametrize(
     "line",
     [
