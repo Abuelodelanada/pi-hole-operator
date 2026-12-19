@@ -1732,6 +1732,65 @@ def test_apply_ftl_config_dns_hosts_round_trip(
     # THEN the read-back passes — the TOML list matches the tuple
 
 
+def test_apply_ftl_config_rev_servers_round_trip(
+    workload: pihole.Pihole,
+    snap_data: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # GIVEN a Pi-hole whose TOML holds the applied revServers list
+    write_cli_pw(snap_data, CLI_PW)
+    write_pihole_toml(
+        snap_data,
+        raw=(
+            "[dns]\nrevServers = ["
+            '"true,192.168.0.0/24,192.168.1.1,lan", '
+            '"true,2001:db8::/32,2001:4860:4860::8888,example.com"'
+            "]\n"
+        ),
+    )
+    api(
+        monkeypatch,
+        {**AUTH_OK, **LOGOUT_OK, "PATCH config": FakeResponse(200, {})},
+    )
+
+    # WHEN dns.revServers is applied as a tuple
+    workload.apply_ftl_config(
+        PASSWORD,
+        {
+            "dns.revServers": (
+                "true,192.168.0.0/24,192.168.1.1,lan",
+                "true,2001:db8::/32,2001:4860:4860::8888,example.com",
+            )
+        },
+    )
+
+    # THEN the read-back passes — the TOML list matches the tuple
+
+
+def test_apply_ftl_config_rev_servers_order_mismatch(
+    workload: pihole.Pihole,
+    snap_data: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # GIVEN revServers entries stored in a different order
+    first = "true,192.168.0.0/24,192.168.1.1,lan"
+    second = "true,192.168.1.0/24,192.168.1.1,other.lan"
+    write_cli_pw(snap_data, CLI_PW)
+    write_pihole_toml(
+        snap_data,
+        raw=f'[dns]\nrevServers = ["{second}", "{first}"]\n',
+    )
+    api(
+        monkeypatch,
+        {**AUTH_OK, **LOGOUT_OK, "PATCH config": FakeResponse(200, {})},
+    )
+
+    # WHEN dns.revServers is applied in the opposite order
+    # THEN the read-back catches the order mismatch
+    with pytest.raises(pihole.PiholeError, match=r"dns\.revServers"):
+        workload.apply_ftl_config(PASSWORD, {"dns.revServers": (first, second)})
+
+
 def test_apply_ftl_config_upstreams_mismatch(
     workload: pihole.Pihole,
     snap_data: pathlib.Path,
@@ -3675,6 +3734,75 @@ def test_dns_hosts_non_string_member_is_none(workload: pihole.Pihole, snap_data:
 
     # WHEN the fact is read
     result = workload.dns_hosts()
+
+    # THEN it is None
+    assert result is None
+
+
+def test_rev_servers_reads_list_from_toml(workload: pihole.Pihole, snap_data: pathlib.Path):
+    """rev_servers turns a TOML list of strings into a tuple."""
+    # GIVEN a pihole.toml with two conditional forwarding entries
+    write_pihole_toml(
+        snap_data,
+        raw=(
+            "[dns]\nrevServers = ["
+            '"true,192.168.0.0/24,192.168.1.1,lan", '
+            '"true,2001:db8::/32,2001:4860:4860::8888,example.com"'
+            "]\n"
+        ),
+    )
+
+    # WHEN the fact is read
+    result = workload.rev_servers()
+
+    # THEN the tuple preserves order
+    assert result == (
+        "true,192.168.0.0/24,192.168.1.1,lan",
+        "true,2001:db8::/32,2001:4860:4860::8888,example.com",
+    )
+
+
+def test_rev_servers_absent_is_none(workload: pihole.Pihole, snap_data: pathlib.Path):
+    """rev_servers returns None when dns.revServers is absent."""
+    # GIVEN a readable pihole.toml without dns.revServers
+    write_pihole_toml(snap_data, raw="[dns]\nupstreams = []\n")
+
+    # WHEN the fact is read
+    result = workload.rev_servers()
+
+    # THEN it is None
+    assert result is None
+
+
+def test_rev_servers_missing_toml_is_none(workload: pihole.Pihole):
+    """rev_servers returns None when pihole.toml does not exist."""
+    # GIVEN no pihole.toml
+    # WHEN the fact is read
+    result = workload.rev_servers()
+
+    # THEN it is None
+    assert result is None
+
+
+def test_rev_servers_not_a_list_is_none(workload: pihole.Pihole, snap_data: pathlib.Path):
+    """rev_servers returns None when dns.revServers is not a list."""
+    # GIVEN a pihole.toml where dns.revServers is a string
+    write_pihole_toml(snap_data, raw='[dns]\nrevServers = "true,192.168.1.0/24,1.1.1.1,lan"\n')
+
+    # WHEN the fact is read
+    result = workload.rev_servers()
+
+    # THEN it is None
+    assert result is None
+
+
+def test_rev_servers_non_string_member_is_none(workload: pihole.Pihole, snap_data: pathlib.Path):
+    """rev_servers returns None when a list member is not a string."""
+    # GIVEN a pihole.toml where a revServers member is an integer
+    write_pihole_toml(snap_data, raw="[dns]\nrevServers = [123]\n")
+
+    # WHEN the fact is read
+    result = workload.rev_servers()
 
     # THEN it is None
     assert result is None

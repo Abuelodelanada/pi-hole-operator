@@ -67,8 +67,9 @@ its refresh is held".
 cannot reach a log line through a `repr()`) plus the config values — the Stage 2
 set, `ntp_server_enabled`, `gravity_schedule`, the Stage 7 DHCP pair
 (`dhcp_enabled`, `dhcp_pool`), and the Stage 9 `local_domain` and
-`local_dns_records`. `None` in an optional field means *not managed*: the charm
-never writes that key, and drift on it is not computed.
+`local_dns_records` and `conditional_forwarding`. `None` in an optional field
+means *not managed*: the charm never writes that key, and drift on it is not
+computed.
 
 What `charm.py` actually holds is `DeclaredIntent = NoIntentYet | PiholeIntent`.
 `NoIntentYet` is the follower case — no password minted yet, so there is nothing
@@ -145,6 +146,7 @@ either read impossible rather than merely discouraged.
 | `dhcp_active` returns `None` | Treated as *open*, same as NTP | Unknown drifts toward the correction. The read-back after the PATCH adjudicates. |
 | `local_domain` returns `None` (the file cannot answer) | Plain `Active`, no note | Unknown is not evidence of a non-default or disabled domain; `test_unmanaged_unknown_local_domain_is_plain_active` pins it. |
 | `dns_hosts` returns `None` (the file cannot answer) | Plain `Active`, no note | Unknown is not evidence of records being present; `test_unmanaged_unknown_local_dns_records_is_plain_active` pins it. |
+| `rev_servers` returns `None` (the file cannot answer) | Plain `Active`, no note | Unknown is not evidence of entries being present; `test_unmanaged_unknown_conditional_forwarding_is_plain_active` pins it. |
 | DHCP enabled but no machine address in the pool's subnet | `_dhcp_steps` returns empty; `Blocked` with the reason named | FTL would log `no address range available` and clients fall back to link-local (snap-constraints §4.4). The gate is a configuration error, not a crash loop — and everything else still converges. |
 | DHCP enabled but 67/udp is held by another process | `_dhcp_steps` returns empty; `Blocked` naming the port and the remedy | FTL crash-loops via `restart-condition: on-failure` when it cannot bind 67 (snap-constraints §4.4). The exemption is evidence-based — FTL up, DHCP active, *and* the port taken — so the inverse state (FTL up, 67 free) also Blocks, naming the unbound daemon (ADR-0006 §2.9). |
 | Pool drift while DHCP is enabled | One atomic pool PATCH, then the `dhcp.active` PATCH | `snap set` cannot move the pool in place (invalid intermediate ranges abort the transaction); one `PATCH /api/config` applies it atomically (ADR-0006 §2.9). |

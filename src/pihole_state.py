@@ -146,6 +146,9 @@ FTL_DEFAULT_LOCAL_DOMAIN = "lan"
 DNS_HOSTS_KEY = "dns.hosts"
 """The FTL config key that holds the local DNS host records."""
 
+REV_SERVERS_KEY = "dns.revServers"
+"""The FTL config key that holds conditional forwarding entries."""
+
 # -- Exporter constants. See ADR-0008 §2.2. ---------------------------
 
 EXPORTER_SNAP_NAME = "pihole-exporter"
@@ -415,6 +418,7 @@ class SnapPresent:
     tls_charm_pem_digest: str | None
     local_domain: str | None
     dns_hosts: tuple[str, ...] | None
+    rev_servers: tuple[str, ...] | None
     exporter: ExporterState = ExporterAbsent()
 
 
@@ -440,6 +444,7 @@ class PiholeIntent:
     dhcp_pool: DhcpPool | None = None
     local_domain: str | None = None
     local_dns_records: tuple[str, ...] | None = None
+    conditional_forwarding: tuple[str, ...] | None = None
     tls: TLSIntent = TLSOff()
     exporter_needed: bool = False
 
@@ -895,6 +900,13 @@ class PiholeFacts(Protocol):
         """
         ...
 
+    def rev_servers(self) -> tuple[str, ...] | None:
+        """``dns.revServers`` as pihole.toml holds it.
+
+        None when the file cannot answer.
+        """
+        ...
+
     # -- Exporter facts. -----------------------------------------------
 
     def exporter_revision(self) -> str | None:
@@ -1021,6 +1033,7 @@ def _fetch(
         tls_charm_pem_digest=pihole.tls_charm_pem_digest(),
         local_domain=pihole.local_domain(),
         dns_hosts=pihole.dns_hosts(),
+        rev_servers=pihole.rev_servers(),
         exporter=ExporterAbsent()
         if exporter_revision is None
         else ExporterPresent(
@@ -1274,6 +1287,11 @@ def _drifted_config(
         drifted.append((LOCAL_DOMAIN_KEY, intent.local_domain))
     if intent.local_dns_records is not None and state.dns_hosts != intent.local_dns_records:
         drifted.append((DNS_HOSTS_KEY, intent.local_dns_records))
+    if (
+        intent.conditional_forwarding is not None
+        and state.rev_servers != intent.conditional_forwarding
+    ):
+        drifted.append((REV_SERVERS_KEY, intent.conditional_forwarding))
     return tuple(drifted)
 
 
@@ -1552,13 +1570,35 @@ def unmanaged_local_dns_records_message(
     )
 
 
+def unmanaged_conditional_forwarding_message(
+    state: SnapPresent,
+    intent: PiholeIntent,
+) -> str | None:
+    """Name conditional forwarding entries the charm is not managing.
+
+    None when the intent manages the key, or the unit holds no entry
+    or cannot answer. See ADR-0005 §2.3.
+    """
+    if intent.conditional_forwarding is not None:
+        return None
+    if not state.rev_servers:
+        return None
+    return (
+        "conditional forwarding entries are set on the unit but not managed "
+        "(conditional-forwarding is empty); setting conditional-forwarding "
+        "replaces them all, so include any you want to keep, or set "
+        "conditional-forwarding=[] to remove them"
+    )
+
+
 def unmanaged_status_notes(state: SnapPresent, intent: PiholeIntent) -> str | None:
-    """Compose the unmanaged local-domain and local-record notes."""
+    """Compose domain, records and forwarding notes."""
     notes = [
         note
         for note in (
             unmanaged_local_domain_message(state, intent),
             unmanaged_local_dns_records_message(state, intent),
+            unmanaged_conditional_forwarding_message(state, intent),
         )
         if note is not None
     ]

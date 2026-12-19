@@ -18,6 +18,7 @@ from pihole_state import (
     EXPORTER_SNAP_REVISIONS,
     FTL_DEFAULT_TLS_CERT,
     LOCAL_DOMAIN_KEY,
+    REV_SERVERS_KEY,
     SNAP_NAME,
     SNAP_REVISIONS,
     TLS_CERT_KEY,
@@ -126,6 +127,7 @@ def converged(**overrides: object) -> SnapPresent:
         tls_charm_pem_digest=None,
         local_domain=None,
         dns_hosts=None,
+        rev_servers=None,
     )
     return dataclasses.replace(state, **overrides)
 
@@ -169,6 +171,7 @@ class FactsStub:
     tls_digest: str | None = None
     local_domain_value: str | None = None
     dns_hosts_value: tuple[str, ...] | None = None
+    rev_servers_value: tuple[str, ...] | None = None
     exporter_rev: str | None = None
     exporter_pinned: str | None = None
     exporter_active_value: bool = False
@@ -304,6 +307,11 @@ class FactsStub:
         """Report the configured dns.hosts sequence."""
         self.reads.append("dns_hosts")
         return self.dns_hosts_value
+
+    def rev_servers(self) -> tuple[str, ...] | None:
+        """Report the configured dns.revServers sequence."""
+        self.reads.append("rev_servers")
+        return self.rev_servers_value
 
     def exporter_revision(self) -> str | None:
         """Report the installed exporter revision."""
@@ -584,6 +592,7 @@ def test_fetch_reads_every_fact_exactly_once():
         "port53_released",
         "port67_free",
         "refresh_held",
+        "rev_servers",
         "tls_cert_path",
         "tls_charm_pem_digest",
         "upstream_dns",
@@ -845,6 +854,8 @@ def test_fetch_populates_local_domain():
 
 RECORD = "192.168.1.10 host.lan"
 OTHER_RECORD = "192.168.1.11 other.lan"
+FORWARDING_ENTRY = "true,192.168.0.0/24,192.168.1.1,lan"
+OTHER_FORWARDING_ENTRY = "true,192.168.1.0/24,192.168.1.1,other.lan"
 
 
 def test_managed_local_dns_records_with_absent_state_yields_set_ftl_config():
@@ -933,6 +944,123 @@ def test_fetch_populates_local_dns_records():
 
     # THEN the tuple lands in the snapshot
     assert state == converged(dns_hosts=(RECORD,))
+
+
+def test_managed_conditional_forwarding_with_absent_state_yields_set_ftl_config():
+    # GIVEN a managed entry and unreadable dns.revServers
+    intent = PiholeIntent(admin_password=PASSWORD, conditional_forwarding=(FORWARDING_ENTRY,))
+    state = converged(rev_servers=None)
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN the entry is applied via the API
+    assert outcomes == (
+        SetFTLConfig(password=PASSWORD, config=((REV_SERVERS_KEY, (FORWARDING_ENTRY,)),)),
+    )
+
+
+def test_managed_conditional_forwarding_with_different_state_yields_set_ftl_config():
+    # GIVEN a managed entry and a different observed list
+    intent = PiholeIntent(admin_password=PASSWORD, conditional_forwarding=(FORWARDING_ENTRY,))
+    state = converged(rev_servers=(OTHER_FORWARDING_ENTRY,))
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN the entry is applied via the API
+    assert outcomes == (
+        SetFTLConfig(password=PASSWORD, config=((REV_SERVERS_KEY, (FORWARDING_ENTRY,)),)),
+    )
+
+
+def test_managed_empty_conditional_forwarding_with_entries_yields_set_ftl_config():
+    # GIVEN a managed empty list and a unit holding entries
+    intent = PiholeIntent(admin_password=PASSWORD, conditional_forwarding=())
+    state = converged(rev_servers=(FORWARDING_ENTRY,))
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN the entries are cleared via the API
+    assert outcomes == (SetFTLConfig(password=PASSWORD, config=((REV_SERVERS_KEY, ()),)),)
+
+
+def test_managed_empty_conditional_forwarding_with_no_entries_is_converged():
+    # GIVEN a managed empty list and a unit holding no entries
+    intent = PiholeIntent(admin_password=PASSWORD, conditional_forwarding=())
+    state = converged(rev_servers=())
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN nothing happens
+    assert outcomes == (Noop(),)
+
+
+def test_conditional_forwarding_order_change_yields_set_ftl_config():
+    # GIVEN the same entries in a different written order
+    intent = PiholeIntent(
+        admin_password=PASSWORD,
+        conditional_forwarding=(OTHER_FORWARDING_ENTRY, FORWARDING_ENTRY),
+    )
+    state = converged(rev_servers=(FORWARDING_ENTRY, OTHER_FORWARDING_ENTRY))
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN the order change is applied via the API
+    assert outcomes == (
+        SetFTLConfig(
+            password=PASSWORD,
+            config=(
+                (
+                    REV_SERVERS_KEY,
+                    (OTHER_FORWARDING_ENTRY, FORWARDING_ENTRY),
+                ),
+            ),
+        ),
+    )
+
+
+def test_matching_conditional_forwarding_is_converged():
+    # GIVEN a managed entry equal to the observed list
+    intent = PiholeIntent(admin_password=PASSWORD, conditional_forwarding=(FORWARDING_ENTRY,))
+    state = converged(rev_servers=(FORWARDING_ENTRY,))
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN nothing happens
+    assert outcomes == (Noop(),)
+
+
+def test_unmanaged_conditional_forwarding_never_emits_the_key():
+    # GIVEN unmanaged forwarding and a unit holding entries
+    state = converged(rev_servers=(FORWARDING_ENTRY,))
+
+    # WHEN the plan is computed
+    outcomes = compute(state, INTENT)
+
+    # THEN no SetFTLConfig carries dns.revServers
+    assert outcomes == (Noop(),)
+    assert not any(
+        key == REV_SERVERS_KEY
+        for outcome in outcomes
+        if isinstance(outcome, SetFTLConfig)
+        for key, _ in outcome.config
+    )
+
+
+def test_fetch_populates_conditional_forwarding():
+    # GIVEN a machine whose pihole.toml holds forwarding entries
+    facts = FactsStub(rev_servers_value=(FORWARDING_ENTRY,))
+
+    # WHEN the world is read
+    state = fetch(facts, PASSWORD)
+
+    # THEN the tuple lands in the snapshot
+    assert state == converged(rev_servers=(FORWARDING_ENTRY,))
 
 
 def test_local_domain_change_reexpands_short_records_in_one_patch():
@@ -2282,16 +2410,124 @@ def test_managed_empty_local_dns_records_never_reports_the_note():
     assert report == ReportThenDiagnose(statuses=(Active(),))
 
 
-def test_unmanaged_notes_compose_deterministically():
-    # GIVEN unmanaged non-default domain and records both present
-    state = converged(local_domain="pepito.lan", dns_hosts=(RECORD,))
+UNMANAGED_FORWARDING_NOTE = (
+    "conditional forwarding entries are set on the unit but not managed "
+    "(conditional-forwarding is empty); setting conditional-forwarding "
+    "replaces them all, so include any you want to keep, or set "
+    "conditional-forwarding=[] to remove them"
+)
+
+
+def test_unmanaged_conditional_forwarding_reports_active_message():
+    # GIVEN an unmanaged intent and a unit holding forwarding entries
+    state = converged(rev_servers=(FORWARDING_ENTRY,))
 
     # WHEN the status is decided
     report = status_plan(state, INTENT, None)
 
-    # THEN domain note precedes records note, joined with "; "
+    # THEN the Active status carries the forwarding note
+    assert report == ReportThenDiagnose(statuses=(Active(message=UNMANAGED_FORWARDING_NOTE),))
+
+
+def test_unmanaged_empty_conditional_forwarding_is_plain_active():
+    # GIVEN an unmanaged intent and a unit holding no forwarding entries
+    state = converged(rev_servers=())
+
+    # WHEN the status is decided
+    report = status_plan(state, INTENT, None)
+
+    # THEN it is plain Active with no note
+    assert report == ReportThenDiagnose(statuses=(Active(),))
+
+
+def test_unmanaged_unknown_conditional_forwarding_is_plain_active():
+    # GIVEN an unmanaged intent and unreadable dns.revServers
+    state = converged(rev_servers=None)
+
+    # WHEN the status is decided
+    report = status_plan(state, INTENT, None)
+
+    # THEN it is plain Active with no note
+    assert report == ReportThenDiagnose(statuses=(Active(),))
+
+
+def test_managed_conditional_forwarding_never_reports_the_note():
+    # GIVEN an intent that manages forwarding, even a different list
+    intent = PiholeIntent(
+        admin_password=PASSWORD,
+        conditional_forwarding=(OTHER_FORWARDING_ENTRY,),
+    )
+    state = converged(rev_servers=(FORWARDING_ENTRY,))
+
+    # WHEN the status is decided
+    report = status_plan(state, intent, None)
+
+    # THEN the forwarding note does not appear
+    assert report == ReportThenDiagnose(statuses=(Active(),))
+
+
+def test_managed_empty_conditional_forwarding_never_reports_the_note():
+    # GIVEN an empty managed intent and entries on the unit
+    intent = PiholeIntent(admin_password=PASSWORD, conditional_forwarding=())
+    state = converged(rev_servers=(FORWARDING_ENTRY,))
+
+    # WHEN the status is decided
+    report = status_plan(state, intent, None)
+
+    # THEN the unmanaged forwarding note does not appear
+    assert report == ReportThenDiagnose(statuses=(Active(),))
+
+
+def test_unmanaged_conditional_forwarding_note_yields_to_maintenance():
+    # GIVEN unmanaged forwarding while FTL is down
+    state = converged(rev_servers=(FORWARDING_ENTRY,), ftl_enabled=False, ftl_active=False)
+
+    # WHEN the status is decided
+    report = status_plan(state, INTENT, None)
+
+    # THEN Maintenance wins over the note
+    assert report == Report(statuses=(Maintenance("starting the Pi-hole FTL daemon"),))
+
+
+def test_unmanaged_conditional_forwarding_note_yields_to_blocked():
+    # GIVEN unmanaged forwarding while the API is down
+    state = converged(rev_servers=(FORWARDING_ENTRY,), api_ready=False)
+
+    # WHEN the status is decided
+    report = status_plan(state, INTENT, None)
+
+    # THEN Blocked wins over the note
     assert report == ReportThenDiagnose(
-        statuses=(Active(message=f"{UNMANAGED_DOMAIN_NOTE}; {UNMANAGED_RECORDS_NOTE}"),)
+        statuses=(
+            Blocked(
+                "FTL is running but its HTTP API on port 80 is not answering; "
+                "check the webserver lines in FTL.log on the machine"
+            ),
+        )
+    )
+
+
+def test_unmanaged_notes_compose_deterministically():
+    # GIVEN all three unmanaged notes present
+    state = converged(
+        local_domain="pepito.lan",
+        dns_hosts=(RECORD,),
+        rev_servers=(FORWARDING_ENTRY,),
+    )
+
+    # WHEN the status is decided
+    report = status_plan(state, INTENT, None)
+
+    # THEN domain, records and forwarding notes join with "; "
+    assert report == ReportThenDiagnose(
+        statuses=(
+            Active(
+                message=(
+                    f"{UNMANAGED_DOMAIN_NOTE}; {UNMANAGED_RECORDS_NOTE}; "
+                    f"{UNMANAGED_FORWARDING_NOTE}"
+                )
+            ),
+        )
     )
 
 

@@ -16,6 +16,102 @@ _DOMAIN_LABEL = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
 """One lowercase DNS label: 1-63 characters, no edge hyphens."""
 
 
+def _valid_domain(value: str) -> bool:
+    """Whether ``value`` is a lowercase DNS name."""
+    labels = value.split(".")
+    return 1 <= len(value) <= 253 and all(_DOMAIN_LABEL.fullmatch(label) for label in labels)
+
+
+def _parse_conditional_network(raw_cidr: str, line: str) -> str:
+    """Validate a CIDR and return canonical text."""
+    if "/" not in raw_cidr:
+        try:
+            address = ipaddress.ip_address(raw_cidr)
+        except ValueError:
+            pass
+        else:
+            prefix = 128 if isinstance(address, ipaddress.IPv6Address) else 32
+            raise ValueError(
+                f"conditional-forwarding line {line!r}: CIDR {raw_cidr!r} must "
+                f"carry a prefix length; write {raw_cidr}/{prefix} for one host"
+            )
+    try:
+        network = ipaddress.ip_network(raw_cidr, strict=True)
+    except ValueError:
+        try:
+            loose = ipaddress.ip_network(raw_cidr, strict=False)
+        except ValueError:
+            raise ValueError(
+                f"conditional-forwarding line {line!r}: {raw_cidr!r} is not a valid CIDR network"
+            ) from None
+        raise ValueError(
+            f"conditional-forwarding line {line!r}: {raw_cidr!r} has host bits set; "
+            f"write {str(loose)!r}"
+        ) from None
+    if network.prefixlen == 0:
+        raise ValueError(
+            f"conditional-forwarding line {line!r}: CIDR {raw_cidr!r} must not use prefix length 0"
+        )
+    return str(network)
+
+
+def _parse_conditional_server(raw_server: str, line: str) -> str:
+    """Validate a server and return canonical text."""
+    address_text = raw_server
+    port_text: str | None = None
+    if "#" in raw_server:
+        address_text, port_text = raw_server.split("#", 1)
+    try:
+        address = ipaddress.ip_address(address_text)
+    except ValueError:
+        raise ValueError(
+            f"conditional-forwarding line {line!r}: server {raw_server!r} must be "
+            "an IPv4 or IPv6 address, optionally with #port"
+        ) from None
+    if isinstance(address, ipaddress.IPv6Address) and address.scope_id is not None:
+        raise ValueError(
+            f"conditional-forwarding line {line!r}: server {raw_server!r} must not "
+            "carry an IPv6 scope id"
+        )
+    if address.is_unspecified:
+        raise ValueError(
+            f"conditional-forwarding line {line!r}: server {raw_server!r} must not be "
+            "an unspecified address"
+        )
+    rendered = str(address)
+    if port_text is None:
+        return rendered
+    if not port_text.isdigit():
+        raise ValueError(
+            f"conditional-forwarding line {line!r}: server port {port_text!r} must "
+            "be digits from 1 to 65535"
+        )
+    port = int(port_text)
+    if not 1 <= port <= 65535:
+        raise ValueError(
+            f"conditional-forwarding line {line!r}: server port {port_text!r} must "
+            "be from 1 to 65535"
+        )
+    return f"{rendered}#{port}"
+
+
+def _parse_conditional_domain(raw_domain: str, line: str) -> str:
+    """Validate a domain and return lowercase text."""
+    if not raw_domain.isascii():
+        raise ValueError(
+            f"conditional-forwarding line {line!r}: domain {raw_domain!r} must be ASCII"
+        )
+    domain = raw_domain.lower()
+    if domain.endswith("."):
+        domain = domain[:-1]
+    if not _valid_domain(domain):
+        raise ValueError(
+            f"conditional-forwarding line {line!r}: domain {raw_domain!r} "
+            "is not a valid DNS domain"
+        )
+    return domain
+
+
 class ListeningMode(StrEnum):
     """The `dns.listeningMode` values this charm can honour.
 
@@ -54,6 +150,7 @@ class IntentFields(TypedDict):
     dhcp_pool: pihole_state.DhcpPool | None
     local_domain: str | None
     local_dns_records: tuple[str, ...] | None
+    conditional_forwarding: tuple[str, ...] | None
 
 
 class PiholeConfig(pydantic.BaseModel):
@@ -155,6 +252,18 @@ class PiholeConfig(pydantic.BaseModel):
             "the unit."
         ),
     )
+    conditional_forwarding: tuple[str, ...] | None = pydantic.Field(
+        default=None,
+        description=(
+            "Conditional forwarding entries, one per line as '<CIDR>,<SERVER>,<DOMAIN>'. "
+            "<CIDR> must include the prefix length; <SERVER> is an IP address optionally "
+            "followed by '#<port>'. Empty means the charm does not manage dns.revServers; "
+            "the literal [] removes every entry. Setting this option replaces all entries on "
+            "the unit, including entries added by hand. Every entry also sends single-label "
+            "names to its server; with several entries any of the configured servers may "
+            "answer them. Changing it restarts the DNS resolver briefly."
+        ),
+    )
 
     @pydantic.field_validator("upstream_dns", mode="before")
     @classmethod
@@ -192,9 +301,7 @@ class PiholeConfig(pydantic.BaseModel):
         value = value.lower()
         if value.endswith("."):
             value = value[:-1]
-        labels = value.split(".")
-        valid = 1 <= len(value) <= 253 and all(_DOMAIN_LABEL.fullmatch(label) for label in labels)
-        if not valid:
+        if not _valid_domain(value):
             raise ValueError(f"local-domain ({original!r}) is not a valid DNS domain")
         return value
 
@@ -260,11 +367,7 @@ class PiholeConfig(pydantic.BaseModel):
                     )
                 else:
                     hostname = f"{hostname}.{local_domain}"
-            labels = hostname.split(".")
-            valid = 1 <= len(hostname) <= 253 and all(
-                _DOMAIN_LABEL.fullmatch(label) for label in labels
-            )
-            if not valid:
+            if not _valid_domain(hostname):
                 raise ValueError(
                     f"local-dns-records line {line!r}: "
                     f"{raw_hostname!r} is not a valid DNS hostname"
@@ -274,6 +377,36 @@ class PiholeConfig(pydantic.BaseModel):
                 raise ValueError(f"local-dns-records has a duplicate record: {address} {hostname}")
             seen.append(key)
             entries.append(f"{address} {hostname}")
+        return tuple(entries)
+
+    @pydantic.field_validator("conditional_forwarding", mode="before")
+    @classmethod
+    def _parse_conditional_forwarding(cls, value: str | None) -> tuple[str, ...] | None:
+        """Parse forwarding; empty unmanaged, [] empty."""
+        if value is None or not value.strip():
+            return None
+        if value.strip() == "[]":
+            return ()
+        lines = tuple(line.strip() for line in value.splitlines() if line.strip())
+        entries: list[str] = []
+        seen_networks: dict[str, str] = {}
+        for line in lines:
+            fields = [field.strip() for field in line.split(",")]
+            if len(fields) != 3:
+                raise ValueError(
+                    f"conditional-forwarding line {line!r} must be '<CIDR>,<SERVER>,<DOMAIN>'"
+                )
+            raw_cidr, raw_server, raw_domain = fields
+            cidr = _parse_conditional_network(raw_cidr, line)
+            server = _parse_conditional_server(raw_server, line)
+            domain = _parse_conditional_domain(raw_domain, line)
+            if cidr in seen_networks:
+                raise ValueError(
+                    f"conditional-forwarding lines {seen_networks[cidr]!r} and "
+                    f"{line!r} repeat network {cidr}"
+                )
+            seen_networks[cidr] = line
+            entries.append(f"true,{cidr},{server},{domain}")
         return tuple(entries)
 
     @pydantic.model_validator(mode="after")
@@ -402,6 +535,7 @@ class PiholeConfig(pydantic.BaseModel):
             ),
             "local_domain": self.local_domain,
             "local_dns_records": self.local_dns_records,
+            "conditional_forwarding": self.conditional_forwarding,
         }
 
 

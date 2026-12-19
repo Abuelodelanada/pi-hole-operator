@@ -1,7 +1,7 @@
 # Implementation roadmap
 
 **Status:** Accepted — each stage's acceptance block records its own state
-**Last updated:** 2026-12-18
+**Last updated:** 2026-12-19
 **Audience:** `charm-engineer`
 
 Staged delivery plan for the charm specified in
@@ -725,6 +725,17 @@ touching `dns.domain.name` when they do not.
   field, and drift entry in `src/pihole_state.py`; `Pihole.dns_hosts()` reads
   `pihole.toml`. Applied through `SetFTLConfig`; its unmanaged status note
   composes with the local-domain note (ADR-0006 §2.13, ADR-0005 §2.3).
+- `conditional-forwarding` string config option (default `""`), parsed and
+  validated in `src/pihole_config.py` (one `<CIDR>,<SERVER>,<DOMAIN>` per
+  non-blank line; empty unmanaged; `[]` managed empty; canonical CIDR and
+  server; optional port; lowercase domain; single-label domain allowed;
+  duplicate network rejected naming both lines) and `REV_SERVERS_KEY`/
+  `rev_servers` fact, intent field, and drift entry in `src/pihole_state.py`;
+  `Pihole.rev_servers()` reads `pihole.toml`. Entries are applied as
+  `true,<CIDR>,<SERVER>,<DOMAIN>` through `SetFTLConfig`; its unmanaged status
+  note composes with the domain and records notes (ADR-0006 §2.14, ADR-0005
+  §2.3). Changing the option restarts FTL in place; the client tolerates the
+  transient outage (ADR-0004 §5.7).
 
 **Tests**
 
@@ -755,6 +766,15 @@ touching `dns.domain.name` when they do not.
   `tests/unit/test_charm.py`, and `tests/integration/test_local_dns_records.py`
   cover parsing and validation, drift, fetch, status notes and composition,
   workload read-back, and DNS-level resolution.
+- Conditional forwarding: `tests/unit/test_pihole_config.py`,
+  `tests/unit/test_pihole_state.py`, `tests/unit/test_pihole.py`,
+  `tests/unit/test_charm.py`, and `tests/integration/test_conditional_forwarding.py`
+  cover parsing and validation, drift, fetch, status notes and composition,
+  workload read-back, and DNS-level behavior. The two-Pi-hole scenario with a
+  real DHCP client is not automated; `test_conditional_forwarding.py` proves the
+  mechanism on one unit — a public name resolves while the general upstream is
+  dead, reverse lookups answer, `[]` clears, and the change restarts FTL in
+  place.
 
 **Acceptance**
 
@@ -811,6 +831,21 @@ touching `dns.domain.name` when they do not.
 - [x] Integration — the default `tox -e integration` suite was green in a
       single run on the current tree on 2026-12-18; no module stalled, so no
       retry was needed.
+- [x] `tests/unit/test_pihole_config.py`, `tests/unit/test_pihole_state.py`,
+      `tests/unit/test_pihole.py`, and `tests/unit/test_charm.py` prove the
+      conditional-forwarding validation matrix, drift, fetch, status note
+      composition, workload read-back, and charm mapping/blocking.
+- [x] Integration — `test_conditional_forwarding.py` green in the targeted run
+      alongside `local_domain`, `local_dns_records`, and `config` on an LXD
+      model on 2026-12-19, proving forwarding with a dead general upstream,
+      reverse lookups, restart on change, untouched default with note, `[]`
+      clearing, invalid blocking, and converged no-op. The two-unit
+      DHCP-client scenario remains deferred; this test covers the mechanism on
+      one unit.
+- [x] Integration — the default `tox -e integration` suite green in a single
+      run on the current tree on 2026-12-19; no module stalled, so no retry was
+      needed.
+- [ ] `charm-reviewer` clean for conditional-forwarding.
 - [x] `charm-reviewer` clean for the 2026-12-18 follow-up — the closure audit
       found nothing blocking; its last item, two corrections to ADR-0004 §5.7,
       was applied afterwards.

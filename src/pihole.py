@@ -28,6 +28,7 @@ from pihole_state import (
     LOCAL_DOMAIN_KEY,
     PIHOLE_TOML,
     PWHASH_KEY,
+    REV_SERVERS_KEY,
     SNAP_DATA,
     SNAP_NAME,
     TLS_CERT_KEY,
@@ -204,14 +205,24 @@ def upstream_dns(value: object) -> tuple[str, ...] | None:
     return None
 
 
-def dns_hosts(value: object) -> tuple[str, ...] | None:
-    """Read `dns.hosts` as a tuple, or None if not a list of strings."""
+def _string_tuple(value: object) -> tuple[str, ...] | None:
+    """Read a TOML string array as a tuple, or None if not one."""
     if not isinstance(value, list):
         return None
     items = cast("list[object]", value)
     if not all(isinstance(item, str) for item in items):
         return None
     return tuple(cast("list[str]", items))
+
+
+def dns_hosts(value: object) -> tuple[str, ...] | None:
+    """Read `dns.hosts` as a tuple, or None if not a list of strings."""
+    return _string_tuple(value)
+
+
+def rev_servers(value: object) -> tuple[str, ...] | None:
+    """Read `dns.revServers` as a tuple, or None when malformed."""
+    return _string_tuple(value)
 
 
 def as_string(value: object) -> str | None:
@@ -613,6 +624,10 @@ class Pihole:
     def dns_hosts(self) -> tuple[str, ...] | None:
         """Return ``dns.hosts`` as a tuple, or None if unreadable."""
         return dns_hosts(config_value(self._read_toml(), DNS_HOSTS_KEY))
+
+    def rev_servers(self) -> tuple[str, ...] | None:
+        """Return ``dns.revServers`` as a tuple, or None."""
+        return rev_servers(config_value(self._read_toml(), REV_SERVERS_KEY))
 
     def tls_charm_pem_digest(self) -> str | None:
         """Return the SHA-256 hex digest of the charm-owned PEM file.
