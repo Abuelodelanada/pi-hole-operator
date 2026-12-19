@@ -55,6 +55,11 @@ class PiholeCharm(ops.CharmBase):
         # state. See ADR-0005 section 2.4.
         self._reconcile_failure: pihole_state.Blocked | None = None
 
+        # Hook-scoped fact for `status_plan`: a config write here may
+        # start an in-place FTL restart, so snap-check is deferred for
+        # this hook. See ADR-0004 §5.7.
+        self._config_write_applied = False
+
         self._cos_agent = COSAgentProvider(
             self,
             relation_name=COS_AGENT_RELATION,
@@ -177,6 +182,7 @@ class PiholeCharm(ops.CharmBase):
                 self._pihole.await_api(timeout)
             case pihole_state.SetFTLConfig(config=config, password=password):
                 self._pihole.apply_ftl_config(password=password, config=dict(config))
+                self._config_write_applied = True
             case pihole_state.WaitForDhcpBind(timeout=timeout):
                 self._pihole.wait_for_dhcp_bind(timeout)
             case pihole_state.WriteGravityTimer(schedule=schedule):
@@ -243,8 +249,13 @@ class PiholeCharm(ops.CharmBase):
             case pihole_state.NoIntentYet():
                 report = pihole_state.status_without_intent(self._reconcile_failure)
             case pihole_state.PiholeIntent() as intent:
-                state = pihole_state.fetch(self._pihole, intent.admin_password)
-                report = pihole_state.status_plan(state, intent, self._reconcile_failure)
+                state = pihole_state.fetch_settled(self._pihole, intent.admin_password)
+                report = pihole_state.status_plan(
+                    state,
+                    intent,
+                    self._reconcile_failure,
+                    config_write_applied=self._config_write_applied,
+                )
             case _ as unreachable:
                 assert_never(unreachable)
 

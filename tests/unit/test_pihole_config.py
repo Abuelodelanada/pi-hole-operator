@@ -217,6 +217,8 @@ INVALID_NAME_254 = ".".join(["a" * 63, "b" * 63, "c" * 63, "d" * 62])
     [
         ("lan", "lan"),
         ("home.arpa", "home.arpa"),
+        ("Home.Arpa", "home.arpa"),
+        ("LAN", "lan"),
         ("a-b.c1", "a-b.c1"),
         ("lan.", "lan"),
         (VALID_LABEL_63, VALID_LABEL_63),
@@ -224,7 +226,7 @@ INVALID_NAME_254 = ".".join(["a" * 63, "b" * 63, "c" * 63, "d" * 62])
     ],
 )
 def test_local_domain_accepts_valid_names(raw: str, expected: str):
-    # GIVEN a valid lowercase DNS domain, possibly with one trailing dot
+    # GIVEN a valid DNS domain, possibly uppercase or one trailing dot
     config = PiholeConfig.model_validate({"local_domain": raw})
 
     # WHEN intent_fields is called
@@ -259,8 +261,6 @@ def test_local_domain_none_is_unmanaged():
 @pytest.mark.parametrize(
     "raw",
     [
-        "LAN",
-        "Home.Arpa",
         "home arpa",
         "a..b",
         "-a",
@@ -275,8 +275,6 @@ def test_local_domain_none_is_unmanaged():
         "münchen.de",
     ],
     ids=[
-        "uppercase",
-        "mixed-case",
         "space",
         "empty-label",
         "leading-hyphen",
@@ -298,6 +296,15 @@ def test_local_domain_rejects_invalid_names(raw: str):
         PiholeConfig.model_validate({"local_domain": raw})
 
     # THEN validation fails and names the option
+    assert "local-domain" in str(exc_info.value)
+
+
+def test_local_domain_rejects_non_ascii_before_lowercasing():
+    # GIVEN a Kelvin sign that lowercases to ASCII "k"
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"local_domain": "\u212a-home.arpa"})
+
+    # THEN validation fails before lowercasing can accept it
     assert "local-domain" in str(exc_info.value)
 
 
@@ -570,3 +577,280 @@ def test_dhcp_disabled_with_partial_pool_passes():
     fields = dict(config.intent_fields())
     assert fields["dhcp_enabled"] is False
     assert fields["dhcp_pool"] is None
+
+
+# -- Stage 9: local-dns-records validation. ----------------------------
+
+
+def test_local_dns_records_default_empty_is_none():
+    # GIVEN the default local-dns-records (empty)
+    config = PiholeConfig()
+
+    # WHEN intent_fields is called
+    fields = dict(config.intent_fields())
+
+    # THEN the charm manages no records
+    assert config.local_dns_records is None
+    assert fields["local_dns_records"] is None
+
+
+def test_local_dns_records_none_is_none():
+    # GIVEN None as local_dns_records (Juju may send None)
+    config = PiholeConfig.model_validate({"local_dns_records": None})
+
+    # WHEN the model is constructed
+    # THEN it normalises to unmanaged
+    assert config.local_dns_records is None
+
+
+def test_local_dns_records_blank_lines_only_is_none():
+    # GIVEN a value with no non-blank lines
+    config = PiholeConfig.model_validate({"local_dns_records": "\n  \n"})
+
+    # WHEN the model is constructed
+    # THEN it is unmanaged
+    assert config.local_dns_records is None
+
+
+def test_local_dns_records_empty_list_literal_is_managed_empty():
+    # GIVEN the literal [] with surrounding whitespace
+    config = PiholeConfig.model_validate({"local_dns_records": "  []  "})
+
+    # WHEN intent_fields is called
+    fields = dict(config.intent_fields())
+
+    # THEN the charm manages an empty list
+    assert config.local_dns_records == ()
+    assert fields["local_dns_records"] == ()
+
+
+def test_local_dns_records_accepts_ipv4_and_ipv6():
+    # GIVEN one IPv4 and one IPv6 record
+    config = PiholeConfig.model_validate(
+        {"local_dns_records": ("192.168.1.10 host4.lan\n2001:db8::10 host6.lan")}
+    )
+
+    # WHEN intent_fields is called
+    fields = dict(config.intent_fields())
+
+    # THEN both entries are kept in order
+    assert config.local_dns_records == (
+        "192.168.1.10 host4.lan",
+        "2001:db8::10 host6.lan",
+    )
+    assert fields["local_dns_records"] == config.local_dns_records
+
+
+def test_local_dns_records_canonicalises_addresses():
+    # GIVEN an IPv6 address with leading zeros
+    config = PiholeConfig.model_validate({"local_dns_records": "2001:0db8:0000::1 host6.lan"})
+
+    # WHEN the records are parsed
+    # THEN the address is canonical text
+    assert config.local_dns_records == ("2001:db8::1 host6.lan",)
+
+
+def test_local_dns_records_accepts_tabs_and_extra_spaces():
+    # GIVEN a line with tabs and extra spaces and blank lines
+    config = PiholeConfig.model_validate(
+        {"local_dns_records": ("\n192.168.1.10\t  host.lan\n\n  192.168.1.11   other.lan  \n")}
+    )
+
+    # WHEN the records are parsed
+    # THEN each entry uses a single space and blank lines are ignored
+    assert config.local_dns_records == (
+        "192.168.1.10 host.lan",
+        "192.168.1.11 other.lan",
+    )
+
+
+def test_local_dns_records_strips_one_trailing_dot():
+    # GIVEN a hostname with a trailing dot
+    config = PiholeConfig.model_validate({"local_dns_records": "192.168.1.10 host.lan."})
+
+    # WHEN the records are parsed
+    # THEN the trailing dot is stripped
+    assert config.local_dns_records == ("192.168.1.10 host.lan",)
+
+
+def test_local_dns_records_rejects_double_trailing_dot():
+    # GIVEN a hostname ending with two dots
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"local_dns_records": "192.168.1.10 host.lan.."})
+
+    # THEN validation fails naming the option
+    assert "local-dns-records" in str(exc_info.value)
+
+
+def test_local_dns_records_rejects_ipv6_scope_id():
+    # GIVEN an IPv6 address carrying a scope id
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"local_dns_records": "fe80::1%eth0 host.lan"})
+
+    # THEN validation fails naming the option
+    assert "local-dns-records" in str(exc_info.value)
+
+
+def test_local_dns_records_expands_short_name_with_local_domain():
+    # GIVEN a short hostname and local-domain set
+    config = PiholeConfig.model_validate(
+        {
+            "local_domain": "home.arpa",
+            "local_dns_records": "192.168.1.10 host",
+        }
+    )
+
+    # WHEN the records are parsed
+    # THEN the short name is expanded
+    assert config.local_dns_records == ("192.168.1.10 host.home.arpa",)
+
+
+def test_local_dns_records_expands_with_normalised_uppercase_domain():
+    # GIVEN uppercase domain and hostname
+    config = PiholeConfig.model_validate(
+        {
+            "local_domain": "Home.Arpa",
+            "local_dns_records": "192.168.1.10 NAS",
+        }
+    )
+
+    # WHEN the records are parsed
+    # THEN both are lowercased before expansion
+    assert config.local_domain == "home.arpa"
+    assert config.local_dns_records == ("192.168.1.10 nas.home.arpa",)
+
+
+def test_local_dns_records_short_name_without_domain_names_both():
+    # GIVEN a short hostname and no local-domain
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"local_dns_records": "192.168.1.10 host"})
+
+    # THEN validation fails naming both options
+    message = str(exc_info.value)
+    assert "local-dns-records" in message
+    assert "local-domain" in message
+
+
+def test_local_dns_records_normalises_uppercase_hostname():
+    # GIVEN an uppercase hostname
+    config = PiholeConfig.model_validate({"local_dns_records": "192.168.1.10 NAS.lan"})
+
+    # WHEN the records are parsed
+    # THEN the hostname is lowercased
+    assert config.local_dns_records == ("192.168.1.10 nas.lan",)
+
+
+def test_local_dns_records_rejects_non_ascii_before_lowercasing():
+    # GIVEN a Kelvin sign that lowercases to ASCII "k"
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"local_dns_records": "192.168.1.10 \u212aas.lan"})
+
+    # THEN validation fails before lowercasing can accept it
+    assert "local-dns-records" in str(exc_info.value)
+
+
+def test_local_dns_records_rejects_single_label_absolute_name():
+    # GIVEN a single label ending in a dot with local-domain set
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate(
+            {
+                "local_domain": "home.arpa",
+                "local_dns_records": "192.168.1.10 nas.",
+            }
+        )
+
+    # THEN it is rejected rather than expanded
+    message = str(exc_info.value)
+    assert "local-dns-records" in message
+    assert "nas" in message
+
+
+def test_local_dns_records_cleared_local_domain_with_short_name_names_both():
+    # GIVEN local-domain cleared and a short-name record
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate(
+            {
+                "local_domain": "",
+                "local_dns_records": "192.168.1.10 nas",
+            }
+        )
+
+    # THEN the error names both options
+    message = str(exc_info.value)
+    assert "local-dns-records" in message
+    assert "local-domain" in message
+
+
+def test_local_dns_records_does_not_duplicate_error_when_local_domain_invalid():
+    # GIVEN an invalid local-domain and a short-name record
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate(
+            {
+                "local_domain": "bad_domain",
+                "local_dns_records": "192.168.1.10 nas",
+            }
+        )
+
+    # THEN only the local-domain error is reported
+    assert len(exc_info.value.errors()) == 1
+    assert exc_info.value.errors()[0]["loc"] == ("local_domain",)
+
+
+def test_local_dns_records_rejects_invalid_address():
+    # GIVEN an invalid address
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"local_dns_records": "999.1.1.1 host.lan"})
+
+    # THEN validation fails naming the option
+    assert "local-dns-records" in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["192.168.1.10", "192.168.1.10 host.lan extra"],
+    ids=["one-field", "three-fields"],
+)
+def test_local_dns_records_rejects_wrong_field_count(line: str):
+    # GIVEN a line without exactly two fields
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"local_dns_records": line})
+
+    # THEN validation fails naming the option
+    assert "local-dns-records" in str(exc_info.value)
+
+
+def test_local_dns_records_rejects_exact_duplicate():
+    # GIVEN the same address and hostname twice
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate(
+            {"local_dns_records": ("192.168.1.10 host.lan\n192.168.1.10 host.lan")}
+        )
+
+    # THEN validation fails naming the option
+    assert "local-dns-records" in str(exc_info.value)
+
+
+def test_local_dns_records_rejects_duplicate_after_normalisation():
+    # GIVEN two records that differ only by hostname case
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate(
+            {"local_dns_records": "192.0.2.1 Host.lan\n192.0.2.1 host.lan"}
+        )
+
+    # THEN validation sees the duplicate after lowercasing
+    assert "duplicate" in str(exc_info.value)
+    assert "local-dns-records" in str(exc_info.value)
+
+
+def test_local_dns_records_allows_same_hostname_with_two_addresses():
+    # GIVEN one hostname with an IPv4 and an IPv6 address
+    config = PiholeConfig.model_validate(
+        {"local_dns_records": ("192.168.1.10 host.lan\n2001:db8::10 host.lan")}
+    )
+
+    # WHEN the records are parsed
+    # THEN both are accepted
+    assert config.local_dns_records == (
+        "192.168.1.10 host.lan",
+        "2001:db8::10 host.lan",
+    )

@@ -22,6 +22,7 @@ from charmlibs import snap, systemd
 import resolved
 from ftl_api import APIConfigError, APITimeoutError, APIUnavailableError, FTLApi
 from pihole_state import (
+    DNS_HOSTS_KEY,
     GRAVITY_TIMER_DROP_IN,
     GRAVITY_TIMER_UNIT,
     LOCAL_DOMAIN_KEY,
@@ -201,6 +202,16 @@ def upstream_dns(value: object) -> tuple[str, ...] | None:
     if isinstance(value, list):
         return tuple(str(item) for item in cast("list[object]", value))
     return None
+
+
+def dns_hosts(value: object) -> tuple[str, ...] | None:
+    """Read `dns.hosts` as a tuple, or None if not a list of strings."""
+    if not isinstance(value, list):
+        return None
+    items = cast("list[object]", value)
+    if not all(isinstance(item, str) for item in items):
+        return None
+    return tuple(cast("list[str]", items))
 
 
 def as_string(value: object) -> str | None:
@@ -599,6 +610,10 @@ class Pihole:
         """
         return self._ftl_config_value(LOCAL_DOMAIN_KEY)
 
+    def dns_hosts(self) -> tuple[str, ...] | None:
+        """Return ``dns.hosts`` as a tuple, or None if unreadable."""
+        return dns_hosts(config_value(self._read_toml(), DNS_HOSTS_KEY))
+
     def tls_charm_pem_digest(self) -> str | None:
         """Return the SHA-256 hex digest of the charm-owned PEM file.
 
@@ -662,6 +677,10 @@ class Pihole:
     def api_facts(self, password: str) -> APIFacts:
         """Establish both API facts from a single session."""
         return self._api.facts(password)
+
+    def settled_api_facts(self, password: str) -> APIFacts:
+        """Establish both API facts, waiting out a restart window."""
+        return self._api.settled_facts(password)
 
     def snap_check(self) -> SnapCheckResult:
         """Run snap-check and return its semantic outcome.

@@ -6,7 +6,7 @@ and snap-constraints §4.4.
 
 import hashlib
 import ipaddress
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, Protocol, assert_never, cast, final
@@ -140,6 +140,11 @@ LOCAL_DOMAIN_KEY = "dns.domain.name"
 
 # FTL's default for `dns.domain.name` (snap-constraints §7.2.3).
 FTL_DEFAULT_LOCAL_DOMAIN = "lan"
+
+# -- Local DNS records. See ADR-0006 §2.13. ---------------------------
+
+DNS_HOSTS_KEY = "dns.hosts"
+"""The FTL config key that holds the local DNS host records."""
 
 # -- Exporter constants. See ADR-0008 §2.2. ---------------------------
 
@@ -409,6 +414,7 @@ class SnapPresent:
     tls_cert_path: str | None
     tls_charm_pem_digest: str | None
     local_domain: str | None
+    dns_hosts: tuple[str, ...] | None
     exporter: ExporterState = ExporterAbsent()
 
 
@@ -433,6 +439,7 @@ class PiholeIntent:
     dhcp_enabled: bool = False
     dhcp_pool: DhcpPool | None = None
     local_domain: str | None = None
+    local_dns_records: tuple[str, ...] | None = None
     tls: TLSIntent = TLSOff()
     exporter_needed: bool = False
 
@@ -774,6 +781,10 @@ class PiholeFacts(Protocol):
         """Classify the password and probe readiness in one session."""
         ...
 
+    def settled_api_facts(self, password: str) -> APIFacts:
+        """Like `api_facts`, waiting out a restart if not ready."""
+        ...
+
     def port53_released(self) -> bool:
         """Whether port 53 is free for Pi-hole."""
         ...
@@ -877,6 +888,13 @@ class PiholeFacts(Protocol):
         """
         ...
 
+    def dns_hosts(self) -> tuple[str, ...] | None:
+        """``dns.hosts`` as pihole.toml holds it.
+
+        None when the file cannot answer.
+        """
+        ...
+
     # -- Exporter facts. -----------------------------------------------
 
     def exporter_revision(self) -> str | None:
@@ -924,17 +942,57 @@ def pem_digest(pem: str) -> str:
 
 
 def fetch(pihole: PiholeFacts, admin_password: str) -> PiholeState:
-    """Read every fact the decision depends on, exactly once.
+    """Read every fact the reconciler depends on, exactly once.
 
-    `admin_password` is a measurement input, not intent. See ADR-0007
-    §4.3.
+    Single-shot API readiness: the reconciler runs before any write in
+    the hook, and `compute` emits `AwaitAPI` when the API is not ready.
+    `admin_password` is a measurement input, not intent. See ADR-0004
+    §5.7 and ADR-0007 §4.3.
     """
+    return _fetch(pihole, admin_password, _single_shot_api_facts)
+
+
+def fetch_settled(pihole: PiholeFacts, admin_password: str) -> PiholeState:
+    """Read every fact for status collection, waiting out a restart.
+
+    The settled read is used only when systemd reports FTL active; an
+    FTL that is not running is never waited on. See ADR-0004 §5.7.
+    """
+    return _fetch(pihole, admin_password, _settled_api_facts)
+
+
+def _single_shot_api_facts(
+    pihole: PiholeFacts,
+    _service: ServiceStatus,
+    admin_password: str,
+) -> APIFacts:
+    """Probe API readiness once, without waiting."""
+    return pihole.api_facts(admin_password)
+
+
+def _settled_api_facts(
+    pihole: PiholeFacts,
+    service: ServiceStatus,
+    admin_password: str,
+) -> APIFacts:
+    """Wait out a restart if FTL is active, otherwise probe once."""
+    if service.active:
+        return pihole.settled_api_facts(admin_password)
+    return pihole.api_facts(admin_password)
+
+
+def _fetch(
+    pihole: PiholeFacts,
+    admin_password: str,
+    read_api: Callable[[PiholeFacts, ServiceStatus, str], APIFacts],
+) -> PiholeState:
+    """Build the state snapshot once, using the chosen API read."""
     revision = pihole.installed_revision()
     if revision is None:
         return SnapAbsent()
 
     service = pihole.ftl_status()
-    api = pihole.api_facts(admin_password)
+    api = read_api(pihole, service, admin_password)
     exporter_revision = pihole.exporter_revision()
     return SnapPresent(
         revision=revision,
@@ -962,6 +1020,7 @@ def fetch(pihole: PiholeFacts, admin_password: str) -> PiholeState:
         tls_cert_path=pihole.tls_cert_path(),
         tls_charm_pem_digest=pihole.tls_charm_pem_digest(),
         local_domain=pihole.local_domain(),
+        dns_hosts=pihole.dns_hosts(),
         exporter=ExporterAbsent()
         if exporter_revision is None
         else ExporterPresent(
@@ -1213,6 +1272,8 @@ def _drifted_config(
         drifted.append(("misc.nice", MISC_NICE))
     if intent.local_domain is not None and state.local_domain != intent.local_domain:
         drifted.append((LOCAL_DOMAIN_KEY, intent.local_domain))
+    if intent.local_dns_records is not None and state.dns_hosts != intent.local_dns_records:
+        drifted.append((DNS_HOSTS_KEY, intent.local_dns_records))
     return tuple(drifted)
 
 
@@ -1470,6 +1531,40 @@ def unmanaged_local_domain_message(
     )
 
 
+def unmanaged_local_dns_records_message(
+    state: SnapPresent,
+    intent: PiholeIntent,
+) -> str | None:
+    """Name local DNS records the charm is not managing.
+
+    None when the intent manages the key, or the unit holds no record
+    or cannot answer. See ADR-0005 §2.3.
+    """
+    if intent.local_dns_records is not None:
+        return None
+    if not state.dns_hosts:
+        return None
+    return (
+        "local DNS records are set on the unit but not managed "
+        "(local-dns-records is empty); setting local-dns-records replaces all "
+        "records on the unit; include any records you want to keep, or set "
+        "local-dns-records=[] to remove them"
+    )
+
+
+def unmanaged_status_notes(state: SnapPresent, intent: PiholeIntent) -> str | None:
+    """Compose the unmanaged local-domain and local-record notes."""
+    notes = [
+        note
+        for note in (
+            unmanaged_local_domain_message(state, intent),
+            unmanaged_local_dns_records_message(state, intent),
+        )
+        if note is not None
+    ]
+    return "; ".join(notes) if notes else None
+
+
 def status_without_intent(failure: Blocked | None) -> Report:
     """Decide the status when nothing can be declared yet.
 
@@ -1484,11 +1579,15 @@ def status_plan(
     state: PiholeState,
     intent: PiholeIntent,
     failure: Blocked | None,
+    *,
+    config_write_applied: bool = False,
 ) -> StatusReport:
     """Decide which statuses to report, in the order they are added.
 
-    Pull gates come before the pushed failure, and a failure stops the
-    plan. See ADR-0005 §2.4 and ADR-0006 §2.9.
+    A config write in this hook returns `Report`, deferring snap-check
+    so its webserver probe cannot race an in-place restart. Pull gates
+    come before the pushed failure, and a failure stops the plan. See
+    ADR-0004 §5.7, ADR-0005 §2.4 and ADR-0006 §2.9.
     """
     statuses: list[UnitStatus] = []
     match state:
@@ -1519,11 +1618,11 @@ def status_plan(
 
     machine = _machine_status(state)
     if isinstance(state, SnapPresent) and isinstance(machine, Active) and not machine.message:
-        note = unmanaged_local_domain_message(state, intent)
+        note = unmanaged_status_notes(state, intent)
         if note is not None:
             machine = Active(message=note)
     statuses.append(machine)
-    if isinstance(machine, Maintenance):
+    if isinstance(machine, Maintenance) or config_write_applied:
         return Report(statuses=tuple(statuses))
     return ReportThenDiagnose(statuses=tuple(statuses))
 

@@ -66,9 +66,9 @@ its refresh is held".
 `PiholeIntent`: `admin_password` (declared `field(repr=False)` so the password
 cannot reach a log line through a `repr()`) plus the config values — the Stage 2
 set, `ntp_server_enabled`, `gravity_schedule`, the Stage 7 DHCP pair
-(`dhcp_enabled`, `dhcp_pool`), and the Stage 9 `local_domain`. `None` in an
-optional field means *not managed*: the charm never writes that key, and drift on
-it is not computed.
+(`dhcp_enabled`, `dhcp_pool`), and the Stage 9 `local_domain` and
+`local_dns_records`. `None` in an optional field means *not managed*: the charm
+never writes that key, and drift on it is not computed.
 
 What `charm.py` actually holds is `DeclaredIntent = NoIntentYet | PiholeIntent`.
 `NoIntentYet` is the follower case — no password minted yet, so there is nothing
@@ -89,7 +89,8 @@ an effect.
 `Blocked` — so the decision does not import `ops`. `status_without_intent`
 handles `NoIntentYet`; `status_plan` handles `PiholeIntent` and returns either
 `Report` or `ReportThenDiagnose`. The union is the decision about whether
-snap-check still has to run, rather than a boolean beside the statuses.
+snap-check still has to run, rather than a boolean beside the statuses;
+`status_plan` returns `Report` when a config write was applied in this hook.
 
 The order of the returned tuple is behaviour: ops resolves equal-priority
 statuses by first-added, so the DHCP gates precede the pushed failure, and a
@@ -100,19 +101,23 @@ names the actionable password states. `charm.py` only converts each value with
 
 ### The effect boundary and the two functions
 
-`PiholeFacts` declares one read per fact `fetch` needs, and nothing else. Two
-implementations exist: `Pihole` in production, and `FactsStub` in the tests.
+`PiholeFacts` declares one read per fact `fetch` and `fetch_settled` need, and
+nothing else. Two implementations exist: `Pihole` in production, and
+`FactsStub` in the tests.
 
-`fetch` is the charm's **only** impure read path, and it short-circuits: if
-`installed_revision()` is `None` it returns `SnapAbsent()` without reading
-anything else, because none of the other facts are knowable.
+`fetch` and `fetch_settled` are the charm's **only** impure read paths, sharing
+the state builder and differing only in the API read: `fetch` is single-shot
+for the reconciler, while `fetch_settled` waits out a restart for status
+collection when FTL is active. They short-circuit: if `installed_revision()` is
+`None` they return `SnapAbsent()` without reading anything else, because none of
+the other facts are knowable.
 
-Its second parameter is `admin_password: str` — a **measurement input**, not the
-intent. A salted `pwhash` cannot be compared, so the only way to observe "does
-FTL accept this password" is to offer a candidate (ADR-0007 §4.3). Taking the
-candidate rather than the whole intent keeps anything *desired* out of the
-function that only observes, and makes reaching for another intent field inside
-`fetch` impossible rather than merely discouraged.
+Their second parameter is `admin_password: str` — a **measurement input**, not
+the intent. A salted `pwhash` cannot be compared, so the only way to observe
+"does FTL accept this password" is to offer a candidate (ADR-0007 §4.3). Taking
+the candidate rather than the whole intent keeps anything *desired* out of the
+functions that only observe, and makes reaching for another intent field inside
+either read impossible rather than merely discouraged.
 
 `compute` dispatches on the state union:
 
@@ -139,6 +144,7 @@ function that only observes, and makes reaching for another intent field inside
 | `misc_nice()` returns `None` (unreadable TOML) | Treated as *drifted* (corrects to `-999`) | Same reasoning as the NTP rows: unknown drifts toward the correction, and the read-back after the PATCH adjudicates. The charm always disables niceness as fixed policy (ADR-0006 §2.3, amended 2026-12-02). |
 | `dhcp_active` returns `None` | Treated as *open*, same as NTP | Unknown drifts toward the correction. The read-back after the PATCH adjudicates. |
 | `local_domain` returns `None` (the file cannot answer) | Plain `Active`, no note | Unknown is not evidence of a non-default or disabled domain; `test_unmanaged_unknown_local_domain_is_plain_active` pins it. |
+| `dns_hosts` returns `None` (the file cannot answer) | Plain `Active`, no note | Unknown is not evidence of records being present; `test_unmanaged_unknown_local_dns_records_is_plain_active` pins it. |
 | DHCP enabled but no machine address in the pool's subnet | `_dhcp_steps` returns empty; `Blocked` with the reason named | FTL would log `no address range available` and clients fall back to link-local (snap-constraints §4.4). The gate is a configuration error, not a crash loop — and everything else still converges. |
 | DHCP enabled but 67/udp is held by another process | `_dhcp_steps` returns empty; `Blocked` naming the port and the remedy | FTL crash-loops via `restart-condition: on-failure` when it cannot bind 67 (snap-constraints §4.4). The exemption is evidence-based — FTL up, DHCP active, *and* the port taken — so the inverse state (FTL up, 67 free) also Blocks, naming the unbound daemon (ADR-0006 §2.9). |
 | Pool drift while DHCP is enabled | One atomic pool PATCH, then the `dhcp.active` PATCH | `snap set` cannot move the pool in place (invalid intermediate ranges abort the transaction); one `PATCH /api/config` applies it atomically (ADR-0006 §2.9). |

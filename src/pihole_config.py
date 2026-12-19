@@ -6,7 +6,7 @@ See ADR-0006 §2.1 and §2.9.
 import ipaddress
 import re
 from enum import StrEnum
-from typing import TypedDict
+from typing import TypedDict, cast
 
 import pydantic
 
@@ -53,6 +53,7 @@ class IntentFields(TypedDict):
     dhcp_enabled: bool
     dhcp_pool: pihole_state.DhcpPool | None
     local_domain: str | None
+    local_dns_records: tuple[str, ...] | None
 
 
 class PiholeConfig(pydantic.BaseModel):
@@ -132,10 +133,26 @@ class PiholeConfig(pydantic.BaseModel):
             "The local DNS domain the charm manages (e.g. lan or home.arpa). "
             "Empty means the charm does not manage dns.domain.name. Clearing "
             "the option does not change the domain on the unit; set "
-            "local-domain=lan to restore FTL's default. Must be a lowercase "
-            "DNS domain (letters, digits, hyphens). Changing it restarts the "
-            "DNS resolver briefly and does not rewrite existing local DNS "
-            "records, CNAMEs, or DHCP hostnames."
+            "local-domain=lan to restore FTL's default. Must be a DNS domain "
+            "(letters, digits, hyphens); letters are converted to lowercase. "
+            "Changing it restarts the DNS resolver briefly and re-expands "
+            "short hostnames in local-dns-records; records, CNAMEs, and DHCP "
+            "hostnames set outside the charm are not rewritten. Clearing "
+            "local-domain while local-dns-records has short hostnames blocks "
+            "the unit until those records use full names."
+        ),
+    )
+    local_dns_records: tuple[str, ...] | None = pydantic.Field(
+        default=None,
+        description=(
+            "Local DNS A/AAAA records, one per line as '<IP> <HOSTNAME>'. "
+            "Empty means the charm does not manage dns.hosts; the literal [] "
+            "removes all records. Setting this option replaces every dns.hosts "
+            "entry on the unit, including entries added by hand. A short "
+            "hostname (no dot) is expanded with local-domain when that option "
+            "is set and is invalid otherwise. Hostname letters are converted "
+            "to lowercase. Clearing the option does not change the records on "
+            "the unit."
         ),
     )
 
@@ -166,17 +183,98 @@ class PiholeConfig(pydantic.BaseModel):
     @pydantic.field_validator("local_domain", mode="before")
     @classmethod
     def _normalise_local_domain(cls, value: str | None) -> str | None:
-        """Empty means unmanaged; validate a lowercase DNS domain."""
+        """Empty means unmanaged; validate a DNS domain."""
         if value is None or value == "":
             return None
         original = value
+        if not value.isascii():
+            raise ValueError(f"local-domain ({original!r}) is not a valid DNS domain")
+        value = value.lower()
         if value.endswith("."):
             value = value[:-1]
         labels = value.split(".")
         valid = 1 <= len(value) <= 253 and all(_DOMAIN_LABEL.fullmatch(label) for label in labels)
         if not valid:
-            raise ValueError(f"local-domain ({original!r}) is not a valid lowercase DNS domain")
+            raise ValueError(f"local-domain ({original!r}) is not a valid DNS domain")
         return value
+
+    @pydantic.field_validator("local_dns_records", mode="before")
+    @classmethod
+    def _parse_local_dns_records(
+        cls, value: str | None, info: pydantic.ValidationInfo
+    ) -> tuple[str, ...] | None:
+        """Parse records; empty is unmanaged, [] is an empty list."""
+        if value is None:
+            return None
+        if not value.strip():
+            return None
+        if value.strip() == "[]":
+            return ()
+        lines = tuple(line.strip() for line in value.splitlines() if line.strip())
+        has_local_domain = "local_domain" in info.data
+        local_domain = cast("str | None", info.data["local_domain"]) if has_local_domain else None
+        entries: list[str] = []
+        seen: list[tuple[str, str]] = []
+        for line in lines:
+            fields = line.split()
+            if len(fields) != 2:
+                raise ValueError(f"local-dns-records line {line!r} must be '<IP> <HOSTNAME>'")
+            raw_address, raw_hostname = fields
+            try:
+                parsed_address = ipaddress.ip_address(raw_address)
+            except ValueError:
+                raise ValueError(
+                    f"local-dns-records line {line!r}: {raw_address!r} is not a valid IP address"
+                ) from None
+            if isinstance(parsed_address, ipaddress.IPv6Address) and (
+                parsed_address.scope_id is not None
+            ):
+                raise ValueError(
+                    f"local-dns-records line {line!r}: {raw_address!r} must not "
+                    "carry an IPv6 scope id"
+                )
+            address = str(parsed_address)
+            if not raw_hostname.isascii():
+                raise ValueError(
+                    f"local-dns-records line {line!r}: {raw_hostname!r} is not an ASCII hostname"
+                )
+            hostname = raw_hostname.lower()
+            if hostname.endswith("."):
+                without_dot = hostname[:-1]
+                if "." not in without_dot:
+                    raise ValueError(
+                        f"local-dns-records line {line!r}: single-label absolute "
+                        f"hostname {raw_hostname!r} is not supported; write "
+                        f"{without_dot!r} to expand it with local-domain, or a "
+                        "full hostname"
+                    )
+                hostname = without_dot
+            if "." not in hostname:
+                if not has_local_domain:
+                    # local-domain failed; do not add a second error.
+                    pass
+                elif local_domain is None:
+                    raise ValueError(
+                        f"local-dns-records line {line!r}: short hostname "
+                        f"{raw_hostname!r} requires local-domain to be set"
+                    )
+                else:
+                    hostname = f"{hostname}.{local_domain}"
+            labels = hostname.split(".")
+            valid = 1 <= len(hostname) <= 253 and all(
+                _DOMAIN_LABEL.fullmatch(label) for label in labels
+            )
+            if not valid:
+                raise ValueError(
+                    f"local-dns-records line {line!r}: "
+                    f"{raw_hostname!r} is not a valid DNS hostname"
+                )
+            key = (address, hostname)
+            if key in seen:
+                raise ValueError(f"local-dns-records has a duplicate record: {address} {hostname}")
+            seen.append(key)
+            entries.append(f"{address} {hostname}")
+        return tuple(entries)
 
     @pydantic.model_validator(mode="after")
     def _validate_dhcp_pool(self) -> PiholeConfig:
@@ -303,6 +401,7 @@ class PiholeConfig(pydantic.BaseModel):
                 else None
             ),
             "local_domain": self.local_domain,
+            "local_dns_records": self.local_dns_records,
         }
 
 

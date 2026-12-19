@@ -354,6 +354,7 @@ def test_a_running_daemon_without_an_api_is_blocked(
     # GIVEN a daemon that is active while its HTTP API is not answering,
     # which after the port correction is a real fault and not a delay
     mock_pihole.api_facts.return_value = api_facts(api_ready=False)
+    mock_pihole.settled_api_facts.return_value = api_facts(api_ready=False)
 
     # WHEN it reconciles
     state_out = ctx.run(ctx.on.update_status(), base_state)
@@ -361,6 +362,33 @@ def test_a_running_daemon_without_an_api_is_blocked(
     # THEN the unit is blocked with something a human can act on
     assert isinstance(state_out.unit_status, testing.BlockedStatus)
     assert "HTTP API on port 80" in state_out.unit_status.message
+
+
+def test_reconciler_takes_the_single_shot_read_and_status_the_settled_read(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+):
+    """Swapping the reads at the charm call sites fails this test.
+
+    Mutation: pass `fetch_settled` to the reconciler and `fetch` to
+    status collection; then `await_api` is never called and the unit
+    is Blocked.
+    """
+    # GIVEN a reconciler that sees the API down and status sees it up
+    mock_pihole.api_facts.return_value = api_facts(api_ready=False)
+    mock_pihole.settled_api_facts.return_value = api_facts(api_ready=True)
+
+    # WHEN update-status reconciles and then collects status
+    state_out = ctx.run(ctx.on.update_status(), base_state)
+
+    # THEN the reconciler acted on the single-shot read, awaiting
+    # the API
+    mock_pihole.await_api.assert_called_once_with(pihole_state.API_READY_TIMEOUT)
+
+    # AND status collection used the settled ready read to report Active
+    assert state_out.unit_status == testing.ActiveStatus()
 
 
 def test_an_open_config_api_is_blocked_and_named(
@@ -373,6 +401,7 @@ def test_an_open_config_api_is_blocked_and_named(
     # the network rewrite its configuration. This should be unreachable
     # by construction; the charm asserts it anyway.
     mock_pihole.api_facts.return_value = api_facts(pihole_state.PasswordUnset())
+    mock_pihole.settled_api_facts.return_value = api_facts(pihole_state.PasswordUnset())
 
     # WHEN it reconciles
     state_out = ctx.run(ctx.on.update_status(), base_state)
@@ -391,6 +420,7 @@ def test_a_rejected_password_is_reapplied_then_blocks(
 ):
     # GIVEN a machine that refuses the password the charm holds
     mock_pihole.api_facts.return_value = api_facts(pihole_state.PasswordRejected())
+    mock_pihole.settled_api_facts.return_value = api_facts(pihole_state.PasswordRejected())
 
     # WHEN it reconciles
     state_out = ctx.run(ctx.on.update_status(), base_state)
@@ -852,7 +882,7 @@ def test_invalid_local_domain_blocks_the_unit(
     mock_resolved: MagicMock,
 ):
     # GIVEN a machine with an invalid local-domain value
-    state_in = dataclasses.replace(base_state, config={"local-domain": "LAN"})
+    state_in = dataclasses.replace(base_state, config={"local-domain": "bad_domain"})
 
     # WHEN the config-changed event fires
     state_out = ctx.run(ctx.on.config_changed(), state_in)
@@ -937,6 +967,113 @@ def test_snap_check_blocked_wins_over_unmanaged_local_domain_note(
     assert isinstance(state_out.unit_status, testing.BlockedStatus)
     assert "[FAIL] network-bind" in state_out.unit_status.message
     assert "not managed" not in state_out.unit_status.message
+
+
+def test_cleared_local_domain_with_short_records_blocks_naming_both(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+):
+    # GIVEN local-domain cleared while records use short names
+    state_in = dataclasses.replace(
+        base_state,
+        config={
+            "local-domain": "",
+            "local-dns-records": "192.0.2.1 nas",
+        },
+    )
+
+    # WHEN the config-changed event fires
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
+
+    # THEN the unit is Blocked naming both options and nothing converges
+    assert isinstance(state_out.unit_status, testing.BlockedStatus)
+    assert "local-domain" in state_out.unit_status.message
+    assert "local-dns-records" in state_out.unit_status.message
+    mock_pihole.apply_ftl_config.assert_not_called()
+
+
+def test_config_changed_with_local_dns_records_flows_to_intent(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+):
+    # GIVEN a machine with local-dns-records set
+    state_in = dataclasses.replace(
+        base_state,
+        config={"local-dns-records": "192.168.1.10 host.lan"},
+    )
+
+    # WHEN the config-changed event fires
+    ctx.run(ctx.on.config_changed(), state_in)
+
+    # THEN the records reach apply_ftl_config as a tuple
+    mock_pihole.apply_ftl_config.assert_called_once_with(
+        password=ADMIN_PASSWORD,
+        config={"dns.hosts": ("192.168.1.10 host.lan",)},
+    )
+
+
+def test_invalid_local_dns_records_blocks_the_unit(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+):
+    # GIVEN a machine with an invalid local-dns-records value
+    state_in = dataclasses.replace(
+        base_state,
+        config={"local-dns-records": "not-an-ip host.lan"},
+    )
+
+    # WHEN the config-changed event fires
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
+
+    # THEN the unit is Blocked naming the option, and nothing converges
+    assert isinstance(state_out.unit_status, testing.BlockedStatus)
+    assert "local-dns-records" in state_out.unit_status.message
+    mock_pihole.apply_ftl_config.assert_not_called()
+
+
+def test_unset_local_dns_records_never_sends_the_key(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+):
+    # GIVEN a machine holding records the operator did not manage
+    mock_pihole.dns_hosts.return_value = ("192.168.1.10 host.lan",)
+
+    # WHEN the config-changed event fires with local-dns-records unset
+    state_out = ctx.run(ctx.on.config_changed(), base_state)
+
+    # THEN the workload never receives dns.hosts
+    assert isinstance(state_out.unit_status, ops.ActiveStatus)
+    mock_pihole.apply_ftl_config.assert_not_called()
+
+
+def test_unset_local_dns_records_reports_active_note(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+):
+    # GIVEN a machine holding unmanaged local DNS records
+    mock_pihole.dns_hosts.return_value = ("192.168.1.10 host.lan",)
+
+    # WHEN status is collected
+    state_out = ctx.run(ctx.on.update_status(), base_state)
+
+    # THEN the unit is Active carrying the records note
+    assert isinstance(state_out.unit_status, ops.ActiveStatus)
+    assert state_out.unit_status.message == (
+        "local DNS records are set on the unit but not managed "
+        "(local-dns-records is empty); setting local-dns-records replaces all "
+        "records on the unit; include any records you want to keep, or set "
+        "local-dns-records=[] to remove them"
+    )
 
 
 def test_config_changed_with_ntp_enabled_applies_set_ntp_server(
@@ -1258,6 +1395,42 @@ def test_free_port_53_action_reports_if_still_not_free(
 # -- Stage 3: snap-check in the status path. ---------------------------
 
 
+def test_a_config_write_flag_reaches_status_plan(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # GIVEN a drifted local domain whose write may restart FTL in place
+    state_in = dataclasses.replace(base_state, config={"local-domain": "home.arpa"})
+    mock_pihole.local_domain.return_value = "other.lan"
+    seen: list[bool] = []
+    original = pihole_state.status_plan
+
+    def spy(
+        state: pihole_state.PiholeState,
+        intent: pihole_state.PiholeIntent,
+        failure: pihole_state.Blocked | None,
+        *,
+        config_write_applied: bool = False,
+    ) -> pihole_state.StatusReport:
+        seen.append(config_write_applied)
+        return original(state, intent, failure, config_write_applied=config_write_applied)
+
+    monkeypatch.setattr(pihole_state, "status_plan", spy)
+
+    # WHEN the config change reconciles and collects status
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
+
+    # THEN the applied SetFTLConfig set the hook-scoped fact and passed
+    # it to status_plan, so this hook did not run snap-check
+    mock_pihole.apply_ftl_config.assert_called_once()
+    assert seen == [True]
+    mock_pihole.snap_check.assert_not_called()
+    assert state_out.unit_status == testing.ActiveStatus()
+
+
 def test_snap_check_exit_0_contributes_to_active(
     ctx: testing.Context[charm.PiholeCharm],
     base_state: testing.State,
@@ -1291,6 +1464,7 @@ def test_a_charm_authored_blocked_wins_the_precedence_tie(
     # GIVEN the security condition the charm most wants to report,
     # AND a snap-check that also fails
     mock_pihole.api_facts.return_value = api_facts(pihole_state.PasswordUnset())
+    mock_pihole.settled_api_facts.return_value = api_facts(pihole_state.PasswordUnset())
     mock_pihole.snap_check.return_value = pihole_state.SnapCheckConfigError(
         output=(
             "Pi-hole System Diagnostics\n\n"

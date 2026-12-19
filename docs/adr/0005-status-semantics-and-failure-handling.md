@@ -9,6 +9,8 @@
 **Amended:** 2026-08-08 — §2.7 retried `snap.SnapError`, which does not cover its sibling exceptions. Corrected to `snap.Error`.
 **Amended:** 2026-11-03 — the status mapping moved into the pure core (`status_plan`/`snap_check_status`) and the push channel is now `pihole_state.Blocked`.
 **Amended:** 2026-12-17 — §2.3 records the unmanaged non-default or disabled local domain as `Active` with a message naming the observed state and available remedies; `Blocked` and `Maintenance` still take precedence.
+**Amended:** 2026-12-17 — §2.3 records the unmanaged local DNS records note as `Active` with a message naming both remedies; `Blocked` and `Maintenance` still take precedence.
+**Amended:** 2026-12-18 — §2.8 records that the API-down `Blocked` is reported only after the bounded restart window, per [ADR-0004 §5.7](0004-ftl-configuration-mechanism.md).
 **Related:** [ADR-0001: Charm Scope and Specification](0001-charm-scope-and-specification.md), [ADR-0003: Reconciler and Functional Core](0003-reconciler-and-functional-core.md), [ADR-0004: FTL Configuration Mechanism](0004-ftl-configuration-mechanism.md)
 
 ---
@@ -125,13 +127,14 @@ ops.BlockedStatus(
 | FTL crash-looping on `EADDRINUSE` | `Blocked` | the launcher no longer pre-checks the port, so this needs intervention |
 | DNS answering, last gravity sync failed | **`Active` with a message** | the workload *is* offering its service, merely degraded |
 | DNS answering, a non-default or disabled local domain on the unit, `local-domain` empty | **`Active` with a message** naming the observed state and the available remedies (or that the option cannot disable a domain) | nothing is broken; the charm has merely stopped managing the key ([ADR-0006 §2.12](0006-configuration-surface.md)) |
+| DNS answering, local DNS records on the unit, `local-dns-records` empty | **`Active` with a message** naming the records state and both remedies | nothing is broken; the charm has merely stopped managing `dns.hosts` ([ADR-0006 §2.13](0006-configuration-surface.md)) |
 | DNS answering but the HTTP API is down | `Blocked` | the admin UI and the config path are both gone; a human must look |
 | daemon serving with `pwhash = ""` | `Blocked` | the config API is open to the network ([ADR-0007 §1.3](0007-admin-password-handling.md)). Should be unreachable by construction, but assert it |
 | snap store transient failure | **retry ~3× in-hook, then raise** | genuinely transient — but see §2.9, which constrains *when* raising is safe |
 | a bug in our own code | **let it raise** | it *is* an error; the traceback is the point |
 
 A `Blocked` or `Maintenance` status still wins over the unmanaged local-domain
-message.
+and local-records messages.
 
 **The bias is toward Blocked, and the reason is specific rather than stylistic:
 keeping the unit removable is a correctness requirement.**
@@ -205,7 +208,8 @@ precondition beyond the start itself.
 
 If the API is unreachable while the daemon is active, that is not "still
 starting" — it is `BlockedStatus`, because something the charm cannot fix has
-gone wrong.
+gone wrong; the charm waits out the bounded restart window first
+(ADR-0004 §5.7).
 
 `snap-check` provides the rest, with semantic exit codes: `0` OK, `1` config
 error, `2` runtime/port error. Both are cheap and side-effect-free, which is what
@@ -282,6 +286,9 @@ for genuine operator problems. Each code path in the handler should call
 `collect_app_status` also exists and the framework only emits it on the leader, so
 it needs no `is_leader()` guard. It adds little for a single-unit charm; it matters
 if peers are ever added.
+
+The API-down `Blocked` is reported only after the bounded restart window
+(ADR-0004 §5.7), so a transient in-place restart is not a `Blocked`.
 
 ---
 

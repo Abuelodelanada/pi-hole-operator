@@ -10,6 +10,19 @@ PATCH authenticates with the admin password. Re-verified on a deployed unit; see
 snap's launcher self-signs TLS and serves the webserver from the first boot
 (upstream PR #15, byte-identical in the pinned revision 1400), so there is no
 bootstrap-phase key and the charm no longer touches `webserver.port`.
+**Amended:** 2026-12-18 — §3B and §8 corrected: a PATCH that changes a
+`FLAG_RESTART_FTL` key restarts FTL in place; §5.7 records bounded tolerance of
+the transient API outage in writes and in the readiness read.
+**Amended:** 2026-12-18 — §5.7 also defers `snap-check` for the hook that
+applied config, so its webserver probe cannot race the restart and report a
+false port conflict.
+**Amended:** 2026-12-18 — §5.7 splits the read entry points, moves the
+snap-check rule into `status_plan`, and records the per-hook worst case.
+**Amended:** 2026-12-18 — §5.7 names the bounded waits and how each can
+overrun its window by an in-flight attempt.
+**Amended:** 2026-12-18 — §5.7 points its list of waits at the outcomes that
+carry a timeout, which adds `AwaitExporterMetrics`, and describes an attempt as
+the requests it makes.
 **Related:** [ADR-0003: Reconciler and Functional Core](0003-reconciler-and-functional-core.md), [ADR-0005: Status Semantics and Failure Handling](0005-status-semantics-and-failure-handling.md), [ADR-0006: Configuration Surface](0006-configuration-surface.md), [ADR-0007: Admin Password Handling](0007-admin-password-handling.md), [ADR-0009: Split the FTL API client out of `Pihole`](0009-ftl-api-client-module.md), [ADR-0011: TLS Certificates for the Admin UI](0011-tls-certificates-for-the-admin-ui.md), [snap constraints §4](../snap-constraints.md)
 
 ---
@@ -94,9 +107,11 @@ from a Juju hook, with `$SNAP_DATA` correctly set to the revision-versioned path
 
 Additional verified properties:
 
-- **Does not restart FTL.** PID identical after applying twice — so no DNS blip,
-  and idempotency comes for free. This is *better* than `snap set`, which
-  restarts whenever a value changes.
+- **Some keys restart FTL in place; others apply live.** A PATCH changing a key
+  flagged `FLAG_RESTART_FTL` makes FTL re-exec itself in place; the PID is
+  unchanged, so it cannot witness the restart, and `cli_pw` rotates. A PATCH
+  that changes nothing does not restart FTL. See §5.7 and
+  [snap-constraints §7.2.3](../snap-constraints.md).
 - Values **persist across an FTL restart**.
 - Precise validation errors: `400` with
   `"hint": "dns.listeningMode: invalid option"` and
@@ -216,6 +231,66 @@ Resolve through the `current` symlink. Verified that `$SNAP_DATA` inside the sna
 is `/var/snap/pihole-by-rajannpatel/1348` — the revision-versioned path. **Never
 hardcode a revision.**
 
+### 5.7 Restart-flagged keys: bounded tolerance of the transient outage
+
+Some keys the charm writes carry `FLAG_RESTART_FTL`; changing one restarts FTL
+in place, and the restart re-creates `cli_pw`. The workload facts — which keys
+carry the flag and how long the restart takes — live in
+[snap-constraints §7.2.3](../snap-constraints.md). A reconcile must tolerate the
+transient API outage that follows a write without predicting which writes
+restart.
+
+**Decision (A), chosen: bound the outage in the client.** Writes retry the
+"open an admin session, PATCH, log out" unit while it raises
+`APIUnavailableError` until `API_RESTART_WINDOW` runs out; a 400 is never
+retried, and a retry carries the same values. Readiness adds a settled read,
+`settled_facts(password)` in the client and `settled_api_facts(password)` on
+`Pihole`/`PiholeFacts`, which polls while `api_ready` is false until the window
+ends; the healthy path makes one probe and never sleeps. The core exposes
+separate named entry points sharing the state builder: `fetch_settled` for
+status collection selects the settled read only when systemd reports FTL active
+(an in-place restart leaves the unit active) and the single-shot read
+otherwise, so an FTL that is not running is never waited on; `fetch` for the
+reconciler always takes the single-shot read because it runs before any write
+in that hook — `compute` emits `AwaitAPI` when `api_ready` is false — so a
+settled read there would fix nothing and only add latency while the API is
+down. These are named entry points, not a boolean parameter.
+
+The status decision lives in the core: `status_plan` takes the hook-scoped
+`config_write_applied` fact and returns `Report` instead of
+`ReportThenDiagnose` when a config write was applied in that hook, so
+`snap-check` does not run and its webserver probe cannot land in the restart
+gap after the API probe saw the old process and report a false port conflict.
+`charm.py` follows the union; the next reconcile still diagnoses.
+
+Rejected alternatives:
+
+- **(B) PATCH with `?restart=false` and an explicit `RestartFTL`.** A hook that
+  dies between the write and the restart leaves `pihole.toml` ahead of the
+  running resolver with no drift visible, so the step is not safe to never run.
+- **(C) Predict restarts from a key table and wait for `cli_pw` to rotate.** A
+  write whose observed value was unknown may change nothing, so no restart comes
+  and the wait times out; the table would also have to follow FTL.
+- **(D) Report `Maintenance` whenever the API is down.** Rejected because it
+  hides a broken webserver, which [ADR-0005](0005-status-semantics-and-failure-handling.md)
+  reports as `Blocked`.
+
+Negative consequences, stated plainly: changing a restart-flagged key
+interrupts DNS for the restart. While the API is really down, a hook can run
+the bounded waits: the outcomes in `src/pihole_state.py` that carry a timeout
+(`AwaitAPI`, `WaitForDhcpBind`, `VerifyServedTLS`, `AwaitExporterMetrics`),
+plus the retried write and the settled read in status collection, both bounded
+by `API_RESTART_WINDOW`. They do not all stack: an `AwaitAPI` timeout raises
+before any `SetFTLConfig` runs (`src/pihole_state.py`). Each loop checks its
+deadline after an attempt, so a wait can overrun its window by one in-flight
+attempt. An attempt is one request per `AwaitAPI` poll, and a short sequence
+(authenticate, probe or PATCH, log out) for the settled read and the retried
+write. Each request is bounded by `API_TIMEOUT`, so an attempt is short when
+connections are refused and longest when sockets hang.
+A probe that lands just before FTL starts its restart reports `Active` for the
+seconds the restart lasts. The decision to use the API over `snap set` still
+stands on reachability ([snap-constraints §4.1](../snap-constraints.md)).
+
 ---
 
 ## 6. Spike results
@@ -228,7 +303,7 @@ Run 2026-08-07 on an Ubuntu 26.04 LXD VM, snap rev 1348.
 | Does `snap run --shell <app> -c '...'` work non-interactively? | **Yes**, with correct `$SNAP_DATA`. |
 | Does `snap get` diverge after a non-`snap set` write? | **Yes.** `snap get ftl.dns.dnssec` → `false` while `pihole.toml` → `true`. |
 | Is `cli_pw` readable, and does it survive a restart? | Readable (0640, 44 chars). **It rotates on every restart.** |
-| Does `PATCH` restart FTL? | **No.** PID unchanged across two applications. |
+| Does `PATCH` restart FTL? | **No.** PID unchanged across two applications. **Corrected 2026-12-18:** the first application changed a `FLAG_RESTART_FTL` key and restarted FTL in place (PID unchanged); the second changed nothing. See §5.7. |
 | Does `PATCH` validate? | Yes for values and types (`400` + hint). **No** for unknown keys (`200`, ignored). |
 
 ---
@@ -255,9 +330,10 @@ Run 2026-08-07 on an Ubuntu 26.04 LXD VM, snap rev 1348.
 - **One mechanism for all 166 keys.** No routing predicate, no per-key
   exception, no `_is_snapd_safe_key`, and the `dns.dnssec` special case
   evaporates because the API applies it correctly.
-- **No DNS blip on config change.** `PATCH` does not restart FTL, so the charm
-  can converge configuration without interrupting the service it exists to
-  provide. `snap set` could not offer this.
+- **Keys without the restart flag apply without a DNS blip — corrected
+  2026-12-18.** A key carrying `FLAG_RESTART_FTL` restarts FTL in place and
+  interrupts DNS for the restart; §5.7 bounds the transient API outage that
+  follows. `snap set` still restarts whenever any value changes.
 - **Idempotency is free**, which satisfies "safe to run twice" without a diff of
   our own.
 - **Better error messages than we could have written.** FTL's `400` hints name

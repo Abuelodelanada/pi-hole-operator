@@ -1,7 +1,7 @@
 # Implementation roadmap
 
 **Status:** Accepted — each stage's acceptance block records its own state
-**Last updated:** 2026-12-17
+**Last updated:** 2026-12-18
 **Audience:** `charm-engineer`
 
 Staged delivery plan for the charm specified in
@@ -206,7 +206,11 @@ stage; everything after it is elaboration.
 
 > **The spike is done.** [ADR-0004](adr/0004-ftl-configuration-mechanism.md) is
 > **Accepted**: steady-state configuration goes through `PATCH /api/config`, which
-> handles all 166 keys including the camelCase ones, and does not restart FTL.
+> handles all 166 keys including the camelCase ones.
+>
+> **Corrected 2026-12-18:** a PATCH that changes a `FLAG_RESTART_FTL` key
+> restarts FTL in place, so the PID cannot witness a restart; the charm
+> tolerates the transient API outage ([ADR-0004 §5.7](adr/0004-ftl-configuration-mechanism.md)).
 > `_is_snapd_safe_key` is **not** part of the design — do not write it.
 
 **Deliverables**
@@ -249,7 +253,8 @@ stage; everything after it is elaboration.
 - The charm never emits `pihole -a -p` or `pihole restartdns` — both are v5 syntax
   that print usage and **exit 0**.
 - `compute` emits `SetFtlConfig` **only** when a value actually changed. (There is
-  no `RestartFtl`: the PATCH applies live — ADR-0004 §6 and §8.)
+  no `RestartFtl`: the PATCH applies live for unflagged keys and restarts FTL in
+  place for flagged keys; ADR-0004 §5.7.)
 - Collections sorted **at construction**, never in the assertion.
 
 **Acceptance**
@@ -258,6 +263,10 @@ stage; everything after it is elaboration.
       restarted (PID unchanged). — `test_a_camelcase_key_lands_without_restarting_ftl`,
       green on LXD 2026-09-05. The PID comes from systemd's `MainPID`, so it
       changes if and only if the service restarted.
+      > **Corrected 2026-12-18:** the test was renamed
+      > `test_a_camelcase_key_lands` and asserts the value and DNS answer; the
+      > PID is not a restart witness because `dns.listeningMode` carries
+      > `FLAG_RESTART_FTL` and restarts FTL in place.
 - [x] `juju config pihole upstream-dns=...` is observable in `pihole.toml` **and**
       in a `dig` result. — `test_upstream_dns_reaches_both_the_toml_and_resolution`.
       The TOML is read with `tomllib` on the unit, not grepped: FTL writes arrays
@@ -271,6 +280,9 @@ stage; everything after it is elaboration.
       `update-status-hook-interval`, which observes `(Noop(),)` directly. It also
       asserts the `applying Noop().` count *rose*, so a hook interval that never
       took effect fails the test instead of passing it.
+      > **Corrected 2026-12-18:** a PATCH may restart FTL in place, so the
+      > witnesses are an unchanged `cli_pw` and no new `Restarting FTL:` line;
+      > the PID alone cannot witness that an in-place restart did not happen.
 - [x] Beyond the stage's own list, ADR-0010 gained its first end-to-end evidence:
       `test_the_installed_revision_is_the_one_pinned_for_this_architecture` reads
       `dpkg --print-architecture` and compares the installed revision to
@@ -691,9 +703,9 @@ touching `dns.domain.name` when they do not.
 
 - `local-domain` string config option in `charmcraft.yaml` (default `""`), with
   pydantic normalisation and validation in `src/pihole_config.py`: empty means
-  unmanaged, a non-empty value is a lowercase DNS domain (one trailing dot
-  stripped, 1–253 characters, labels 1–63 characters), anything else blocks the
-  unit via `load_config(errors="blocked")`.
+  unmanaged, a non-empty value is a DNS domain normalised to lowercase (one
+  trailing dot stripped, 1–253 characters, labels 1–63 characters), anything
+  else blocks the unit via `load_config(errors="blocked")`.
 - `LOCAL_DOMAIN_KEY` (`dns.domain.name`), the `local_domain` fact, intent field,
   and drift entry in `src/pihole_state.py`; `Pihole.local_domain()` reads the key
   from `pihole.toml` in `src/pihole.py`. Reconciles through the existing
@@ -706,12 +718,21 @@ touching `dns.domain.name` when they do not.
   option cannot disable a domain (ADR-0005 §2.3, ADR-0006 §2.12).
   The option descriptions in `charmcraft.yaml` and `src/pihole_config.py` say
   that clearing leaves the value and `local-domain=lan` restores FTL's default.
+- `local-dns-records` string config option (default `""`), parsed and validated
+  in `src/pihole_config.py` (one `<IP> <HOSTNAME>` per non-blank line; empty
+  unmanaged; `[]` managed empty; short names expand with `local-domain`;
+  exact-entry duplicate check) and `DNS_HOSTS_KEY`/`dns_hosts` fact, intent
+  field, and drift entry in `src/pihole_state.py`; `Pihole.dns_hosts()` reads
+  `pihole.toml`. Applied through `SetFTLConfig`; its unmanaged status note
+  composes with the local-domain note (ADR-0006 §2.13, ADR-0005 §2.3).
 
 **Tests**
 
-- Pure: `tests/unit/test_pihole_config.py` accepts valid names and rejects
-  uppercase, whitespace, empty labels, leading/trailing hyphens, over-long
-  labels and names, underscores, URLs, and non-ASCII, naming `local-domain`.
+- Pure: `tests/unit/test_pihole_config.py` accepts valid names (mixed case is
+  normalised to lowercase) and rejects whitespace, empty labels,
+  leading/trailing hyphens, over-long labels and names, underscores, URLs,
+  single-label absolute hostnames, and non-ASCII (including the Kelvin sign),
+  naming `local-domain` or `local-dns-records`.
 - Pure: `tests/unit/test_pihole_state.py` asserts a set intent with drifted
   state emits `SetFTLConfig` for `dns.domain.name`, a matching state is
   converged, unmanaged intent never emits the key, and `fetch` populates the
@@ -729,6 +750,11 @@ touching `dns.domain.name` when they do not.
   snap-check running; `tests/integration/test_local_domain.py` proves clearing
   the option reports the message, keeps the value, and `local-domain=lan`
   restores the default with no `CHANGED` annotation.
+- Local DNS records: `tests/unit/test_pihole_config.py`,
+  `tests/unit/test_pihole_state.py`, `tests/unit/test_pihole.py`,
+  `tests/unit/test_charm.py`, and `tests/integration/test_local_dns_records.py`
+  cover parsing and validation, drift, fetch, status notes and composition,
+  workload read-back, and DNS-level resolution.
 
 **Acceptance**
 
@@ -745,6 +771,9 @@ touching `dns.domain.name` when they do not.
 - [x] Integration — `test_local_domain.py` green on an LXD model on
       2026-12-16, reading `dns.domain.name` back from `pihole.toml` and proving
       the in-place restart through systemd `MainPID`, `FTL.log`, and `cli_pw`.
+      > **Corrected 2026-12-18:** `MainPID` is only a service-level guard
+      > (in-place restarts keep it); `FTL.log` and `cli_pw` are the restart
+      > witnesses.
       The default suite was not green in a single run: the first run was green
       for `test_actions_and_diagnostics`, `test_config`, `test_cos_agent`, and
       the unmarked `test_dhcp` test (`-m "not dhcp"` excludes the DHCP-marked
@@ -759,6 +788,35 @@ touching `dns.domain.name` when they do not.
 - [x] Integration — `test_clearing_managed_domain_reports_it_and_lan_restores_default`
       in `tests/integration/test_local_domain.py` green on an LXD model on
       2026-12-17.
+- [x] `tests/unit/test_pihole_config.py`, `tests/unit/test_pihole_state.py`,
+      `tests/unit/test_pihole.py`, and `tests/unit/test_charm.py` prove the
+      local-dns-records parsing and validation matrix, drift, fetch, status
+      note composition, workload read-back, and charm mapping/blocking.
+- [x] Integration — `test_local_dns_records.py` green on an LXD model on
+      2026-12-17, including DNS-level `dig` resolution and no-restart evidence.
+- [x] Local-domain and local-dns-records case-folding and interaction:
+      `tests/unit/test_pihole_config.py`, `tests/unit/test_pihole_state.py`,
+      and `tests/unit/test_charm.py` prove lowercase normalisation, non-ASCII
+      rejection, single-label absolute rejection, re-expansion in one PATCH,
+      and cleared-domain blocking naming both options.
+- [x] Transient API outage tolerance: `tests/unit/test_ftl_api.py` and
+      `tests/unit/test_pihole_state.py` prove bounded write retry, settled
+      readiness read only when FTL is active, no retry of a 400, and the healthy
+      path never sleeping; `tests/unit/test_pihole_state.py` proves the
+      snap-check rule in `status_plan`, and `tests/unit/test_charm.py` proves
+      the config-write fact reaches it.
+- [x] Integration — the targeted run for `local_domain`, `local_dns_records`,
+      `config`, and `actions_and_diagnostics` was green on an LXD model on
+      2026-12-18 before the status-core follow-up.
+- [x] Integration — the default `tox -e integration` suite was green in a
+      single run on the current tree on 2026-12-18; no module stalled, so no
+      retry was needed.
+- [x] `charm-reviewer` clean for the 2026-12-18 follow-up — the closure audit
+      found nothing blocking; its last item, two corrections to ADR-0004 §5.7,
+      was applied afterwards.
+- [x] `charm-reviewer` clean for the local-dns-records follow-up — reopened
+      2026-12-18 after an independent review, closed the same day by the
+      follow-up above.
 - [x] `charm-reviewer` clean — closure audit found nothing blocking.
 - [x] `charm-reviewer` clean for the unmanaged local-domain status follow-up —
       closure audit found nothing blocking.

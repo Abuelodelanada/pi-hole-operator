@@ -2,14 +2,12 @@
 
 The parsed TOML value alone is not proof the daemon serves it: FTL
 applies ``dns.domain.name`` by re-execing itself in place. These tests
-read the unit's real state — parsed ``pihole.toml``, systemd's
-``MainPID``, ``FTL.log``, and the rotating ``cli_pw`` file — rather
-than trusting an exit code.
+read the unit's real state — parsed ``pihole.toml``, ``FTL.log``, the
+rotating ``cli_pw`` file, and systemd's ``MainPID`` as a service-level
+guard — rather than trusting an exit code.
 """
 
-import json
 import time
-from typing import cast
 
 import jubilant
 
@@ -19,22 +17,22 @@ from tests.integration.conftest import (
     DEPLOY_TIMEOUT,
     NOOP,
     PIHOLE_TOML,
+    RESTART_MARKER,
+    cli_password,
     ftl_pid,
     logged,
+    restart_lines,
+    set_domain_out_of_band,
     settled,
     toml_value,
 )
-
-FTL_LOG = "/var/snap/pihole-by-rajannpatel/common/var/log/pihole/FTL.log"
-CLI_PW = "/var/snap/pihole-by-rajannpatel/current/etc/pihole/cli_pw"
 
 LOCAL_DOMAIN = "home.arpa"
 CHANGED_DOMAIN = "lab.internal"
 """A second valid domain, used to provoke a fresh in-place restart."""
 OUT_OF_BAND_DOMAIN = "out-of-band.internal"
-INVALID_DOMAIN = "Home.Arpa"
+INVALID_DOMAIN = "bad_domain"
 
-RESTART_MARKER = "Restarting FTL:"
 RESTART_REASON = "dnsmasq config changed"
 
 RESTART_TIMEOUT = 30
@@ -64,58 +62,6 @@ def toml_key_line(juju: jubilant.Juju, section: str, key: str) -> str:
     return line
 
 
-def restart_lines(juju: jubilant.Juju) -> list[str]:
-    """The FTL.log lines where FTL reports restarting itself."""
-    script = (
-        "import json, pathlib; "
-        f"lines = pathlib.Path({FTL_LOG!r}).read_text(errors='replace').splitlines(); "
-        f"print(json.dumps([line for line in lines if {RESTART_MARKER!r} in line]))"
-    )
-    result = juju.exec(f'python3 -c "{script}"', unit=f"{APP_NAME}/0")
-    parsed: object = json.loads(result.stdout)
-    assert isinstance(parsed, list), f"FTL.log scan returned {parsed!r}"
-    return cast("list[str]", parsed)
-
-
-def cli_password(juju: jubilant.Juju) -> str:
-    """Read the snap's rotating CLI password from the unit."""
-    script = f"import pathlib; print(pathlib.Path({CLI_PW!r}).read_text().strip())"
-    result = juju.exec(f'python3 -c "{script}"', unit=f"{APP_NAME}/0")
-    password = result.stdout.strip()
-    assert password, "cli_pw is empty or missing"
-    return password
-
-
-def set_domain_out_of_band(juju: jubilant.Juju, domain: str) -> None:
-    """Set dns.domain.name through the FTL API, not charm config."""
-    password = juju.run(f"{APP_NAME}/0", "get-admin-password").results["password"]
-    assert password
-    auth_body = repr({"password": password})
-    patch_body = repr({"config": {"dns": {"domain": {"name": domain}}}})
-    script = (
-        "import json, urllib.request\n"
-        "def call(method, path, body=None, sid=None):\n"
-        "    data = None if body is None else json.dumps(body).encode()\n"
-        "    req = urllib.request.Request(\n"
-        "        'http://127.0.0.1/api/' + path, data=data, method=method\n"
-        "    )\n"
-        "    req.add_header('Content-Type', 'application/json')\n"
-        "    if sid is not None:\n"
-        "        req.add_header('sid', sid)\n"
-        "    with urllib.request.urlopen(req) as resp:\n"
-        "        if resp.status == 204:\n"
-        "            return {}\n"
-        "        return json.load(resp)\n"
-        f"auth = call('POST', 'auth', {auth_body})\n"
-        "sid = auth['session']['sid']\n"
-        "try:\n"
-        f"    call('PATCH', 'config', {patch_body}, sid)\n"
-        "finally:\n"
-        "    call('DELETE', 'auth', None, sid)\n"
-    )
-    juju.exec(f'python3 -c "{script}"', unit=f"{APP_NAME}/0")
-
-
 def test_default_local_domain_is_untouched(deployed: jubilant.Juju):
     # GIVEN a unit with the option unset and a non-default domain
     # written out of band through the FTL API
@@ -143,7 +89,7 @@ def test_default_local_domain_is_untouched(deployed: jubilant.Juju):
     deployed.model_config({"update-status-hook-interval": "10s"})
     try:
         time.sleep(35)
-        deployed.wait(settled, timeout=DEPLOY_TIMEOUT)
+        deployed.wait(settled, error=jubilant.any_blocked, timeout=DEPLOY_TIMEOUT)
     finally:
         deployed.model_config({"update-status-hook-interval": "5m"})
 
@@ -162,7 +108,7 @@ def test_setting_local_domain_applies_it(deployed: jubilant.Juju):
     # GIVEN a converged unit holding some other domain
     # WHEN the operator sets a local domain
     deployed.config(APP_NAME, {"local-domain": LOCAL_DOMAIN})
-    deployed.wait(settled, timeout=DEPLOY_TIMEOUT)
+    deployed.wait(settled, error=jubilant.any_blocked, timeout=DEPLOY_TIMEOUT)
 
     # THEN the parsed pihole.toml carries the requested value
     assert toml_value(deployed, "dns", "domain", "name") == LOCAL_DOMAIN
@@ -176,13 +122,10 @@ def test_changing_local_domain_restarts_ftl_in_place(deployed: jubilant.Juju):
 
     # WHEN the operator changes the local domain
     deployed.config(APP_NAME, {"local-domain": CHANGED_DOMAIN})
-    deployed.wait(settled, timeout=DEPLOY_TIMEOUT)
+    deployed.wait(settled, error=jubilant.any_blocked, timeout=DEPLOY_TIMEOUT)
 
     # THEN the new value landed in pihole.toml
     assert toml_value(deployed, "dns", "domain", "name") == CHANGED_DOMAIN
-
-    # AND the daemon restarted in place: the MainPID is unchanged.
-    assert ftl_pid(deployed) == pid_before
 
     # AND FTL.log gained a line for that restart and its reason.
     deadline = time.monotonic() + RESTART_TIMEOUT
@@ -209,6 +152,9 @@ def test_changing_local_domain_restarts_ftl_in_place(deployed: jubilant.Juju):
         time.sleep(1)
     assert cli_after != cli_before
 
+    # AND the service-level MainPID stayed put.
+    assert ftl_pid(deployed) == pid_before
+
     # AND DNS still answers after the in-place restart
     deadline = time.monotonic() + DNS_TIMEOUT
     answer = ""
@@ -229,7 +175,7 @@ def test_converged_local_domain_reconcile_restarts_nothing(
 ):
     # GIVEN a converged unit whose local domain is already applied
     deployed.config(APP_NAME, {"local-domain": CHANGED_DOMAIN})
-    deployed.wait(settled, timeout=DEPLOY_TIMEOUT)
+    deployed.wait(settled, error=jubilant.any_blocked, timeout=DEPLOY_TIMEOUT)
 
     restarts_before = restart_lines(deployed)
     cli_before = cli_password(deployed)
@@ -243,7 +189,7 @@ def test_converged_local_domain_reconcile_restarts_nothing(
     deployed.model_config({"update-status-hook-interval": "10s"})
     try:
         time.sleep(35)
-        deployed.wait(settled, timeout=DEPLOY_TIMEOUT)
+        deployed.wait(settled, error=jubilant.any_blocked, timeout=DEPLOY_TIMEOUT)
     finally:
         deployed.model_config({"update-status-hook-interval": "5m"})
 
@@ -285,6 +231,7 @@ def test_invalid_local_domain_blocks_and_preserves_value(
     assert toml_value(deployed, "dns", "domain", "name") == previous_domain
 
     # WHEN a valid value is restored
+    # (the starting Blocked is expected, so it is not an error)
     deployed.config(APP_NAME, {"local-domain": CHANGED_DOMAIN})
     status = deployed.wait(settled, timeout=DEPLOY_TIMEOUT)
 
@@ -299,11 +246,11 @@ def test_clearing_managed_domain_reports_it_and_lan_restores_default(
 ):
     # GIVEN a unit managed at home.arpa
     deployed.config(APP_NAME, {"local-domain": LOCAL_DOMAIN})
-    deployed.wait(settled, timeout=DEPLOY_TIMEOUT)
+    deployed.wait(settled, error=jubilant.any_blocked, timeout=DEPLOY_TIMEOUT)
 
     # WHEN local-domain is cleared
     deployed.config(APP_NAME, {"local-domain": ""})
-    status = deployed.wait(settled, timeout=DEPLOY_TIMEOUT)
+    status = deployed.wait(settled, error=jubilant.any_blocked, timeout=DEPLOY_TIMEOUT)
 
     # THEN the unit is active with a message naming the domain and
     # that it is not managed, while pihole.toml keeps the domain
@@ -315,7 +262,7 @@ def test_clearing_managed_domain_reports_it_and_lan_restores_default(
 
     # WHEN local-domain=lan is set
     deployed.config(APP_NAME, {"local-domain": "lan"})
-    status = deployed.wait(settled, timeout=DEPLOY_TIMEOUT)
+    status = deployed.wait(settled, error=jubilant.any_blocked, timeout=DEPLOY_TIMEOUT)
 
     # THEN the message is gone, the value is lan, and no CHANGED
     # annotation remains
