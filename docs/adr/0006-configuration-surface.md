@@ -21,6 +21,9 @@
 **Amended:** 2026-12-18 — §2.12 and §2.13 normalise names to lowercase after rejecting non-ASCII input instead of rejecting uppercase; §2.12 records that changing `local-domain` re-expands short names in `local-dns-records` and clearing it blocks while short names remain.
 **Amended:** 2026-12-18 — §2.3 corrected: `ntp.sync.active` carries `FLAG_RESTART_FTL`, so changing it restarts FTL in place ([ADR-0004 §5.7](0004-ftl-configuration-mechanism.md)).
 **Amended:** 2026-12-18 — §2.1 types `local-domain` as a DNS domain normalised to lowercase; §2.13 records that setting `local-dns-records` replaces every `dns.hosts` entry on the unit, including hand-added ones.
+**Amended:** 2026-12-19 — §2.1 gains `conditional-forwarding`, and §2.14 records whole-list ownership of `dns.revServers`, `[]` as managed empty, the canonicalisation and duplicate-network rules, and the rejected alternatives.
+**Amended:** 2026-12-19 — §2.14 bounds the strict-subset rationale (prefix 0 and unspecified servers), records single-label and same-domain server-group behaviour, and records the reverse-only restriction and duplicate-rule consequence.
+**Amended:** 2026-12-19 — §2.14 records the mandatory-domain restriction as a deliberate cost left possible to extend, and the duplicate-rule consequence for dnsmasq server groups.
 **Related:** [ADR-0001: Charm Scope and Specification](0001-charm-scope-and-specification.md), [ADR-0004: FTL Configuration Mechanism](0004-ftl-configuration-mechanism.md), [ADR-0007: Admin Password Handling](0007-admin-password-handling.md), [ADR-0011: TLS Certificates for the Admin UI](0011-tls-certificates-for-the-admin-ui.md)
 
 ---
@@ -62,6 +65,7 @@ re-added.
 | `dhcp-netmask` | string (dotted-quad IPv4) | Same class as `dhcp-range-start`; dotted-quad only, so the validator rejects prefix-length forms. The served subnet need not equal the unit's own — the unservable gate (see §2.9) is what stops a pool the machine cannot serve. See §2.9. |
 | `local-domain` | string (DNS domain, normalised to lowercase) | No charm owns the local DNS suffix and no relation interface exists for it; a Juju space does not express a DNS suffix; an out-of-band `snap set` is not deployment shape — it is untracked configuration, and the charm needs the suffix as its own input for the local DNS naming follow-ups in [BACKLOG.md](../BACKLOG.md). Empty means unmanaged. See §2.12. |
 | `local-dns-records` | string (one `<IP> <HOSTNAME>` per line) | Names of infrastructure no charm manages; no `dns_record` requirer is deployed here (see §2.13); a Juju space does not express records; out-of-band UI/API edits are undeclarative and lost on recreate. Empty means unmanaged; `[]` removes all records. See §2.13. |
+| `conditional-forwarding` | string (one `<CIDR>,<SERVER>,<DOMAIN>` per line) | Which server answers for which subnet and domain is network data no charm owns; no relation interface covers forwarding a zone to a server (`dns_record` is for address records); a Juju space does not express it; entries added by hand in the UI are undeclarative and lost on recreate. Empty means unmanaged; `[]` removes every entry. See §2.14. |
 
 `pydantic` parses all of these via `self.load_config(PiholeConfig,
 errors="blocked")`. Dashes map to underscores automatically, `Field(alias=...)` is
@@ -428,6 +432,63 @@ the charm's accepted set is a strict subset of FTL's hosts syntax: a single
 hostname per entry (FTL accepts several), hostnames under the lowercase label
 rule (within `valid_domain`), no comment or newline, and canonical addresses
 that parse with `inet_pton` (no IPv6 scope id).
+
+### 2.14 `conditional-forwarding` owns the whole `dns.revServers` list
+
+`conditional-forwarding` is a multiline string, default empty. Each non-blank
+line is `<CIDR>,<SERVER>,<DOMAIN>`, trimmed; the charm always writes the entry
+as `true,<CIDR>,<SERVER>,<DOMAIN>` and stores entries in written order. CIDR
+must carry a prefix and is canonicalised with
+`ipaddress.ip_network(..., strict=True)`; a bare address is rejected with the
+single-host prefix suggested, and host bits set are rejected naming the network
+address. SERVER is an IPv4 or IPv6 address with an optional `#port` from 1 to
+65535 given in digits (scope id rejected). DOMAIN is rejected if non-ASCII,
+lowercased, stripped of one trailing dot, and follows the same label rule as
+`local-domain`; single labels are allowed and no short-name expansion occurs. A
+canonical network may appear once; the second line is rejected naming both
+lines. The same domain with different networks is allowed. Empty means
+**unmanaged**: the charm never writes `dns.revServers` and leaves what is on the
+unit. The literal `[]` means **managed empty**, removing every entry. When set,
+the charm owns `dns.revServers` as a whole list through the existing FTL-API
+config path: setting the option replaces every entry on the unit, including
+entries added by hand. Changing it restarts FTL in place
+([snap-constraints §7.2.10](../snap-constraints.md)); no separate outcome is
+needed.
+
+The strict subset is bounded for reasons, not just conservatism: a prefix of 0
+is rejected because dnsmasq rejects it during the syntax test FTL runs before
+replying to the PATCH, which would turn it into a generic push-failure
+`Blocked`; an unspecified server (`0.0.0.0` or `::`) is rejected because the API
+accepts and stores it while dnsmasq silently discards the server
+([snap-constraints §7.2.10](../snap-constraints.md)). Every entry also emits
+`server=//<target>` for single-label names; all such servers form one dnsmasq
+group, so with several entries any configured server may answer any single-label
+query. The duplicate rule has the same group consequence for a domain: in
+dnsmasq all servers listed for a domain form one group, so a domain that appears
+on two networks is answered by either target for every client, not by the server
+of the client's own subnet ([snap-constraints §7.2.10](../snap-constraints.md)).
+Deliberate restriction: FTL accepts an entry without a domain, which forwards
+only reverse lookups; the option does not offer that form, keeps the line
+`<CIDR>,<SERVER>,<DOMAIN>`, and rejects two-field lines. The cost is that an
+operator who wants only reverse lookups forwarded has no valid input; leaving
+the domain optional is a possible extension.
+
+Approach (A), chosen: a config option for the forwarding map, because the
+operator owns which server answers for which subnet and domain.
+
+Rejected alternatives:
+
+- **A relation.** No relation interface covers forwarding a zone to a server;
+  `dns_record` is for creating address records, not zone forwarding.
+- **Entries added by hand in the UI.** Undeclarative and lost when the unit is
+  recreated; the charm cannot reconcile drift or carry them across a deployment.
+
+Consequences: clearing the option leaves the entries on the unit and the status
+reports them ([ADR-0005 §2.3](0005-status-semantics-and-failure-handling.md));
+changing the option briefly interrupts DNS for the restart; the charm's accepted
+set is a strict subset of FTL's syntax (always enabled, CIDR prefix mandatory
+and non-zero, server must be an IP address and not unspecified, domain mandatory
+and lowercase, port 1–65535).
 
 ---
 

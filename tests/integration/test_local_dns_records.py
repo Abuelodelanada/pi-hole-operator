@@ -21,10 +21,11 @@ from tests.integration.conftest import (
     set_dns_hosts_out_of_band,
     settled,
     toml_value,
+    wait_for_dns,
+    wait_for_no_dns,
 )
 
 LOCAL_DOMAIN = "home.arpa"
-DNS_TIMEOUT = 60
 
 
 def apply_records(deployed: jubilant.Juju, records: str) -> None:
@@ -34,49 +35,6 @@ def apply_records(deployed: jubilant.Juju, records: str) -> None:
         {"local-domain": LOCAL_DOMAIN, "local-dns-records": records},
     )
     deployed.wait(settled, error=jubilant.any_blocked, timeout=DEPLOY_TIMEOUT)
-
-
-def wait_for_dns(
-    deployed: jubilant.Juju,
-    qtype: str,
-    name: str,
-    expected: str,
-    timeout: int = DNS_TIMEOUT,
-) -> None:
-    """Wait until dig returns the expected address."""
-    deadline = time.monotonic() + timeout
-    answer = ""
-    while time.monotonic() < deadline:
-        result = deployed.exec(
-            f"dig +short @127.0.0.1 {qtype} {name}",
-            unit=f"{APP_NAME}/0",
-        )
-        answer = result.stdout.strip()
-        if answer == expected:
-            return
-        time.sleep(1)
-    assert answer == expected, f"expected {expected!r} for {qtype} {name}, got {answer!r}"
-
-
-def wait_for_no_dns(
-    deployed: jubilant.Juju,
-    qtype: str,
-    name: str,
-    timeout: int = DNS_TIMEOUT,
-) -> None:
-    """Wait until dig returns no address."""
-    deadline = time.monotonic() + timeout
-    answer = ""
-    while time.monotonic() < deadline:
-        result = deployed.exec(
-            f"dig +short @127.0.0.1 {qtype} {name}",
-            unit=f"{APP_NAME}/0",
-        )
-        answer = result.stdout.strip()
-        if not answer:
-            return
-        time.sleep(1)
-    assert not answer, f"expected no answer for {qtype} {name}, got {answer!r}"
 
 
 def test_default_local_dns_records_is_untouched(deployed: jubilant.Juju):
@@ -186,7 +144,7 @@ def test_empty_list_clears_local_dns_records(deployed: jubilant.Juju):
 
     # THEN the list is empty and the name no longer resolves
     assert toml_value(deployed, "dns", "hosts") == []
-    wait_for_no_dns(deployed, "A", "gone.home.arpa")
+    wait_for_no_dns(deployed, "A", "gone.home.arpa", expect_rcode="NXDOMAIN")
 
 
 def test_invalid_local_dns_records_blocks_and_preserves_value(

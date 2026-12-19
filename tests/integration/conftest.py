@@ -14,6 +14,8 @@ Juju-created container.
 import json
 import os
 import pathlib
+import re
+import time
 from typing import cast
 
 import jubilant
@@ -28,6 +30,8 @@ BASE = "ubuntu@26.04"
 
 # Gravity bootstrap downloads a blocklist, so convergence is slow.
 DEPLOY_TIMEOUT = 900
+
+DNS_TIMEOUT = 60
 
 FTL_SERVICE = "snap.pihole-by-rajannpatel.pihole-ftl.service"
 PIHOLE_TOML = "/var/snap/pihole-by-rajannpatel/current/etc/pihole/pihole.toml"
@@ -148,6 +152,84 @@ def set_domain_out_of_band(juju: jubilant.Juju, domain: str) -> None:
 def set_dns_hosts_out_of_band(juju: jubilant.Juju, hosts: list[str]) -> None:
     """Set dns.hosts through the FTL API, not charm config."""
     _patch_ftl_config_out_of_band(juju, {"dns": {"hosts": hosts}})
+
+
+def set_rev_servers_out_of_band(juju: jubilant.Juju, entries: list[str]) -> None:
+    """Set dns.revServers through the FTL API, not charm config."""
+    _patch_ftl_config_out_of_band(juju, {"dns": {"revServers": entries}})
+
+
+def wait_for_dns(
+    deployed: jubilant.Juju,
+    qtype: str,
+    name: str,
+    expected: str,
+    timeout: int = DNS_TIMEOUT,
+) -> None:
+    """Wait until dig returns the expected address."""
+    deadline = time.monotonic() + timeout
+    answer = ""
+    while time.monotonic() < deadline:
+        result = deployed.exec(
+            f"dig +short @127.0.0.1 {qtype} {name}",
+            unit=f"{APP_NAME}/0",
+        )
+        answer = result.stdout.strip()
+        if answer == expected:
+            return
+        time.sleep(1)
+    assert answer == expected, f"expected {expected!r} for {qtype} {name}, got {answer!r}"
+
+
+def _dig_status(output: str) -> str | None:
+    """Read the DNS RCODE status from dig's comments, if any."""
+    for line in output.splitlines():
+        if "->>HEADER<<-" not in line:
+            continue
+        match = re.search(r"\bstatus: ([A-Z]+)", line)
+        if match is not None:
+            return match.group(1)
+    return None
+
+
+def _dig_answer_lines(output: str) -> list[str]:
+    """Keep DNS answer lines, dropping dig comments and diagnostics."""
+    return [
+        line.strip()
+        for line in output.splitlines()
+        if line.strip() and not line.lstrip().startswith(";")
+    ]
+
+
+def wait_for_no_dns(
+    deployed: jubilant.Juju,
+    qtype: str,
+    name: str,
+    timeout: int = DNS_TIMEOUT,
+    *,
+    expect_rcode: str | None = None,
+) -> None:
+    """Wait until dig returns no answer, optionally with a RCODE."""
+    deadline = time.monotonic() + timeout
+    status: str | None = None
+    answers: list[str] = []
+    while time.monotonic() < deadline:
+        result = deployed.exec(
+            f"dig +time=2 +tries=1 +noall +comments +answer @127.0.0.1 {qtype} {name} || true",
+            unit=f"{APP_NAME}/0",
+        )
+        status = _dig_status(result.stdout)
+        answers = _dig_answer_lines(result.stdout)
+        if not answers and (expect_rcode is None or status == expect_rcode):
+            return
+        time.sleep(1)
+    if expect_rcode is None:
+        assert not answers, f"expected no answer for {qtype} {name}, got {answers!r}"
+    else:
+        assert status == expect_rcode and not answers, (
+            f"expected RCODE {expect_rcode} with no answer for {qtype} {name}, "
+            f"got status {status!r} with {answers!r}"
+        )
 
 
 def settled(status: jubilant.Status) -> bool:

@@ -1076,6 +1076,88 @@ def test_unset_local_dns_records_reports_active_note(
     )
 
 
+def test_config_changed_with_conditional_forwarding_flows_to_intent(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+):
+    # GIVEN a machine with conditional-forwarding set
+    state_in = dataclasses.replace(
+        base_state,
+        config={"conditional-forwarding": "1.0.0.0/24,1.1.1.1,example.com"},
+    )
+
+    # WHEN the config-changed event fires
+    ctx.run(ctx.on.config_changed(), state_in)
+
+    # THEN the entry reaches apply_ftl_config as a tuple
+    mock_pihole.apply_ftl_config.assert_called_once_with(
+        password=ADMIN_PASSWORD,
+        config={"dns.revServers": ("true,1.0.0.0/24,1.1.1.1,example.com",)},
+    )
+
+
+def test_invalid_conditional_forwarding_blocks_the_unit(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+):
+    # GIVEN a machine with an invalid conditional-forwarding value
+    state_in = dataclasses.replace(
+        base_state,
+        config={"conditional-forwarding": "192.168.1.1,1.1.1.1,example.com"},
+    )
+
+    # WHEN the config-changed event fires
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
+
+    # THEN the unit is Blocked naming the option, and nothing converges
+    assert isinstance(state_out.unit_status, testing.BlockedStatus)
+    assert "conditional-forwarding" in state_out.unit_status.message
+    mock_pihole.apply_ftl_config.assert_not_called()
+
+
+def test_unset_conditional_forwarding_never_sends_the_key(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+):
+    # GIVEN entries the operator did not ask the charm to manage
+    mock_pihole.rev_servers.return_value = ("true,192.168.1.0/24,192.168.1.1,lan",)
+
+    # WHEN config-changed fires with conditional-forwarding unset
+    state_out = ctx.run(ctx.on.config_changed(), base_state)
+
+    # THEN the workload never receives dns.revServers
+    assert isinstance(state_out.unit_status, ops.ActiveStatus)
+    mock_pihole.apply_ftl_config.assert_not_called()
+
+
+def test_unset_conditional_forwarding_reports_active_note(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+):
+    # GIVEN a machine holding unmanaged conditional forwarding entries
+    mock_pihole.rev_servers.return_value = ("true,192.168.1.0/24,192.168.1.1,lan",)
+
+    # WHEN status is collected
+    state_out = ctx.run(ctx.on.update_status(), base_state)
+
+    # THEN the unit is Active carrying the forwarding note
+    assert isinstance(state_out.unit_status, ops.ActiveStatus)
+    assert state_out.unit_status.message == (
+        "conditional forwarding entries are set on the unit but not managed "
+        "(conditional-forwarding is empty); setting conditional-forwarding "
+        "replaces them all, so include any you want to keep, or set "
+        "conditional-forwarding=[] to remove them"
+    )
+
+
 def test_config_changed_with_ntp_enabled_applies_set_ntp_server(
     ctx: testing.Context[charm.PiholeCharm],
     base_state: testing.State,

@@ -11,6 +11,7 @@
 **Amended:** 2026-12-17 — §2.3 records the unmanaged non-default or disabled local domain as `Active` with a message naming the observed state and available remedies; `Blocked` and `Maintenance` still take precedence.
 **Amended:** 2026-12-17 — §2.3 records the unmanaged local DNS records note as `Active` with a message naming both remedies; `Blocked` and `Maintenance` still take precedence.
 **Amended:** 2026-12-18 — §2.8 records that the API-down `Blocked` is reported only after the bounded restart window, per [ADR-0004 §5.7](0004-ftl-configuration-mechanism.md).
+**Amended:** 2026-12-19 — §2.3 adds the unmanaged conditional-forwarding note as `Active` with a message naming both remedies; `Blocked` and `Maintenance` still take precedence.
 **Related:** [ADR-0001: Charm Scope and Specification](0001-charm-scope-and-specification.md), [ADR-0003: Reconciler and Functional Core](0003-reconciler-and-functional-core.md), [ADR-0004: FTL Configuration Mechanism](0004-ftl-configuration-mechanism.md)
 
 ---
@@ -128,6 +129,7 @@ ops.BlockedStatus(
 | DNS answering, last gravity sync failed | **`Active` with a message** | the workload *is* offering its service, merely degraded |
 | DNS answering, a non-default or disabled local domain on the unit, `local-domain` empty | **`Active` with a message** naming the observed state and the available remedies (or that the option cannot disable a domain) | nothing is broken; the charm has merely stopped managing the key ([ADR-0006 §2.12](0006-configuration-surface.md)) |
 | DNS answering, local DNS records on the unit, `local-dns-records` empty | **`Active` with a message** naming the records state and both remedies | nothing is broken; the charm has merely stopped managing `dns.hosts` ([ADR-0006 §2.13](0006-configuration-surface.md)) |
+| DNS answering, conditional forwarding entries on the unit, `conditional-forwarding` empty | **`Active` with a message** naming the entries state and both remedies | nothing is broken; the charm has merely stopped managing `dns.revServers` ([ADR-0006 §2.14](0006-configuration-surface.md)) |
 | DNS answering but the HTTP API is down | `Blocked` | the admin UI and the config path are both gone; a human must look |
 | daemon serving with `pwhash = ""` | `Blocked` | the config API is open to the network ([ADR-0007 §1.3](0007-admin-password-handling.md)). Should be unreachable by construction, but assert it |
 | snap store transient failure | **retry ~3× in-hook, then raise** | genuinely transient — but see §2.9, which constrains *when* raising is safe |

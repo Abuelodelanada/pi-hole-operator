@@ -97,9 +97,9 @@ Ordered by estimated value — user impact against implementation risk.
    needs its own handler. (ADR-0007)
 9. **`app_pwhash`** for non-2FA-aware API clients. No demand yet. (ADR-0007)
 10. **Local DNS naming options** — follow-up configuration for the local DNS
-    domain: local CNAMEs, DHCP hostname reservations, conditional forwarding,
-    and an extra-dnsmasq-lines escape hatch. Deferred rather than added
-    alongside `local-domain`, which is the input all of them need. **Trigger:**
+    domain: local CNAMEs, DHCP hostname reservations, and an extra-dnsmasq-lines
+    escape hatch. Deferred rather than added alongside `local-domain`, which is
+    the input all of them need. **Trigger:**
     [Abuelodelanada/pi-hole-operator#20](https://github.com/Abuelodelanada/pi-hole-operator/issues/20)
     (`local-domain`) has landed. (ADR-0006 §2.12)
 
@@ -140,6 +140,12 @@ worth doing:
   is an illustration inside an Accepted ADR, so correcting it is a judgement call
   about how much history to rewrite. **Trigger:** the next reader who is confused
   by it, or a new ADR that supersedes 0003.
+- **The two-Pi-hole conditional-forwarding scenario with a real DHCP client is
+  not automated.** One unit with a dead general upstream proves the forwarding
+  route; a second Pi-hole serving DHCP and a client receiving its lease need a
+  multi-machine LXD model with a shared bridge. **Trigger:** a test topology
+  that can attach two units and a DHCP client to one LXD bridge is available.
+  (ADR-0006 §2.14)
 - **The DHCP plugs stay connected after DHCP is disabled** — a retained
   capability on machines that once served DHCP, accepted by decision because a
   connected plug is passive and re-enabling reconnects via drift (ADR-0006

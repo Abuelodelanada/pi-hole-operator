@@ -51,6 +51,49 @@ juju run pi-hole/0 get-admin-password
 
 Every other option is listed by `juju config pi-hole`.
 
+### Local DNS names
+
+Three options give the devices on your network stable names. Each one manages
+its setting only while it has a value: an empty option leaves what is on the
+unit untouched, and clearing it never restores a default.
+
+**The local domain** (`local-domain`). Names of DHCP clients and of the records
+below end in this domain. It replaces Pi-hole's default `lan`:
+
+```sh
+juju config pi-hole local-domain=home.arpa
+```
+
+**Local records** (`local-dns-records`). Static names for machines with fixed
+addresses, one `<IP> <HOSTNAME>` pair per line:
+
+```sh
+juju config pi-hole local-dns-records=$'192.168.1.165 manolito.lan\n192.168.1.54 susanita.lan'
+```
+
+A hostname with no dot is completed with `local-domain`, so with
+`local-domain=lan` the line `192.168.1.50 nas` becomes `nas.lan`. A hostname
+without a dot is rejected when `local-domain` is empty. One name can have
+several addresses, which is how a machine gets both its IPv4 and its IPv6
+record. The literal `[]` removes every record.
+
+**Conditional forwarding** (`conditional-forwarding`). Sends the queries of a
+network range, or of a domain, to another DNS server, one
+`<CIDR>,<SERVER>,<DOMAIN>` entry per line. This is how a second Pi-hole resolves
+the names of the clients of the Pi-hole that serves DHCP:
+
+```sh
+juju config pi-hole conditional-forwarding=$'192.168.1.0/24,192.168.1.165,lan'
+```
+
+The server can carry a port, as in `192.168.1.165#5353`. The literal `[]`
+removes every entry.
+
+Setting any of the three options replaces everything the unit holds for that
+setting, including entries added by hand in the web interface. After you clear
+one and entries remain on the unit, the unit stays active and its status says
+so; `juju status` shows the message with the way to resolve it.
+
 ### Optional integrations
 
 **HTTPS with a managed certificate.** The UI also serves 443 with a self-signed

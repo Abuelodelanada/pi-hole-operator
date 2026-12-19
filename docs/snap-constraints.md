@@ -576,10 +576,10 @@ restarted FTL in place, which keeps the PID, and the second changed nothing. The
 restart re-creates `cli_pw` (`create_cli_password()` from
 `src/webserver/webserver.c`). Of the keys the charm writes, these carry the flag
 at FTL tag v6.7 (`src/config/config.c`): `dns.upstreams`, `dns.listeningMode`,
-`dns.dnssec`, `dns.domain.name`, `ntp.sync.active`, `ntp.ipv4.active`,
-`ntp.ipv6.active`, `misc.nice`, `dhcp.start`, `dhcp.end`, `dhcp.router`,
-`dhcp.netmask`, `dhcp.active`, and `webserver.tls.cert`; `dns.blocking.active`
-and `dns.hosts` do not.
+`dns.dnssec`, `dns.domain.name`, `dns.revServers`, `ntp.sync.active`,
+`ntp.ipv4.active`, `ntp.ipv6.active`, `misc.nice`, `dhcp.start`, `dhcp.end`,
+`dhcp.router`, `dhcp.netmask`, `dhcp.active`, and `webserver.tls.cert`;
+`dns.blocking.active` and `dns.hosts` do not.
 
 **Measured 2026-12-18 on LXD, snap revision 1495:** across in-place restarts in
 `FTL.log`, `Restarting FTL:` to the new `FTL started on` line took 1.32–1.61 s,
@@ -687,6 +687,58 @@ label rule (within `valid_domain`), no comment or newline, and canonical
 addresses that parse with `inet_pton` (no IPv6 scope id). The charm sends
 single-space entries, so its byte-for-byte read-back holds across that
 whitespace sanitisation.
+
+### 7.2.10 `dns.revServers` is a restart-flagged JSON list of reverse servers
+
+**Source-verified 2026-12-19 against FTL tag v6.7:** `dns.revServers` is a
+`CONF_JSON_STRING_ARRAY` defaulting to an empty array, validated by
+`validate_dns_revServers`, and flagged `FLAG_RESTART_FTL`
+(`src/config/config.c` lines 598–604). Changing it therefore restarts FTL in
+place, as `dns.domain.name` does. FTL's entry form is
+`<enabled>,<ip-address>[/<prefix-len>],<server>[#<port>][,<domain>]`
+(`src/config/validator.c`, `validate_dns_revServers` starts at line 443): it
+checks the address with `inet_pton`, the port with a range from 0 to 65535, and
+the domain with `valid_domain`; the server field also accepts a domain. The
+charm's accepted set is a strict subset: always `true`, the CIDR prefix
+required and non-zero, the server an IP address (not unspecified) with optional
+`#port` from 1 to 65535, and a lowercase ASCII domain required. FTL's own
+validator accepts prefix 0 (`src/config/validator.c` lines 529–535 reject only
+negative prefix lengths), but prefix 0 is rejected by the charm because
+dnsmasq's parser requires a prefix of at least 1 (`src/dnsmasq/option.c` lines
+1169–1170 for IPv4 and 1255–1256 for IPv6), and FTL runs that syntax test in
+`write_dnsmasq_config` before sending the PATCH response (`src/api/config.c`
+line 838), returning 400 on failure. FTL stores the
+strings exactly as sent: `src/config/toml_writer.c` sanitises only `dns.hosts`
+(lines 113–117). The generated dnsmasq configuration
+(`src/config/dnsmasq_config.c`, around lines 504–550) emits
+`rev-server=<cidr>,<target>` and, when the entry has a domain,
+`server=/<domain>/<target>`, so every query for that domain goes to that server;
+it also emits `server=//<target>` unless `dns.domainNeeded` is set (lines
+566–569), sending single-label names to the same server. Every entry emits
+`server=//<target>` regardless of its domain; dnsmasq flags those servers with
+`SERV_FOR_NODOTS` (`src/dnsmasq/option.c` lines 3132–3138) and sorts all such
+servers into one group (`src/dnsmasq/domain-match.c` lines 536–540), so any of
+the configured servers may answer any single-label query. Likewise, identical
+domains sort together as one server group (`src/dnsmasq/domain-match.c` lines
+542–549), so a domain configured on two networks may be answered by either
+target for every client. When a forwarded domain equals `dns.domain.name`, the
+generator stops marking that domain local around lines 643–668: it writes no
+`local=/<domain>/`, so the unit forwards those names instead of answering
+`NXDOMAIN`. This is the behaviour the conditional-forwarding option relies on,
+and it does not require `local-domain` to be managed.
+
+**Live-verified 2026-12-19 on a deployed unit (revision 1495), out of band
+through the API with no charm config:** `PATCH /api/config` with
+`dns.revServers = ["true,192.168.0.0/24,0.0.0.0,example.com"]` returned 200;
+`pihole.toml` stored the entry verbatim; `dnsmasq.conf` emitted
+`rev-server=192.168.0.0/24,0.0.0.0`, `server=/example.com/0.0.0.0`, and
+`server=//0.0.0.0`; `FTL.log` recorded the dnsmasq-config restart with no
+nameserver error. With `upstream-dns=1.1.1.1`, DNS still answered through the
+general upstream; with `upstream-dns=192.0.2.1`, `example.com` and
+`www.example.com` timed out. dnsmasq discards an IPv4 server of `0.0.0.0` at
+startup (`src/dnsmasq/network.c` lines 1614–1620, "0.0.0.0 is nothing"), so the
+stored entry is accepted and silently useless; the charm rejects unspecified
+server addresses (`0.0.0.0` and `::`).
 
 ### 7.3 `snap-check` exit codes
 

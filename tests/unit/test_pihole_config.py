@@ -854,3 +854,326 @@ def test_local_dns_records_allows_same_hostname_with_two_addresses():
         "192.168.1.10 host.lan",
         "2001:db8::10 host.lan",
     )
+
+
+# -- Stage 9: conditional-forwarding validation. ------------------
+
+FORWARDING_V4 = "true,192.168.1.0/24,192.168.1.1,lan"
+FORWARDING_V6 = "true,2001:db8::/32,2001:4860:4860::8888,example.com"
+
+
+def test_conditional_forwarding_default_empty_is_none():
+    # GIVEN the default conditional-forwarding (empty)
+    config = PiholeConfig()
+
+    # WHEN intent_fields is called
+    fields = dict(config.intent_fields())
+
+    # THEN the charm manages no forwarding entries
+    assert config.conditional_forwarding is None
+    assert fields["conditional_forwarding"] is None
+
+
+def test_conditional_forwarding_none_is_none():
+    # GIVEN None as conditional_forwarding (Juju may send None)
+    config = PiholeConfig.model_validate({"conditional_forwarding": None})
+
+    # WHEN the model is constructed
+    # THEN it normalises to unmanaged
+    assert config.conditional_forwarding is None
+
+
+def test_conditional_forwarding_blank_lines_only_is_none():
+    # GIVEN a value with no non-blank lines
+    config = PiholeConfig.model_validate({"conditional_forwarding": "\n  \n"})
+
+    # WHEN the model is constructed
+    # THEN it is unmanaged
+    assert config.conditional_forwarding is None
+
+
+def test_conditional_forwarding_empty_list_literal_is_managed_empty():
+    # GIVEN the literal [] with surrounding whitespace
+    config = PiholeConfig.model_validate({"conditional_forwarding": "  []  "})
+
+    # WHEN intent_fields is called
+    fields = dict(config.intent_fields())
+
+    # THEN the charm manages an empty list
+    assert config.conditional_forwarding == ()
+    assert fields["conditional_forwarding"] == ()
+
+
+def test_conditional_forwarding_accepts_ipv4_and_ipv6_networks():
+    # GIVEN one IPv4 and one IPv6 forwarding entry
+    config = PiholeConfig.model_validate(
+        {
+            "conditional_forwarding": (
+                "192.168.1.0/24,192.168.1.1,lan\n2001:db8::/32,2001:4860:4860::8888,example.com"
+            )
+        }
+    )
+
+    # WHEN intent_fields is called
+    fields = dict(config.intent_fields())
+
+    # THEN both entries are kept in order, always enabled
+    assert config.conditional_forwarding == (FORWARDING_V4, FORWARDING_V6)
+    assert fields["conditional_forwarding"] == config.conditional_forwarding
+
+
+def test_conditional_forwarding_accepts_optional_server_port():
+    # GIVEN a server carrying a port
+    config = PiholeConfig.model_validate(
+        {"conditional_forwarding": "192.168.1.0/24,192.168.1.1#5353,lan"}
+    )
+
+    # WHEN the entry is parsed
+    # THEN the port is preserved
+    assert config.conditional_forwarding == ("true,192.168.1.0/24,192.168.1.1#5353,lan",)
+
+
+def test_conditional_forwarding_trims_fields_and_ignores_blank_lines():
+    # GIVEN whitespace around fields and blank lines
+    config = PiholeConfig.model_validate(
+        {"conditional_forwarding": ("\n  192.168.1.0/24 ,  192.168.1.1#53 ,  Example.LAN.  \n\n")}
+    )
+
+    # WHEN the entries are parsed
+    # THEN fields are trimmed and normalised, and blank lines ignored
+    assert config.conditional_forwarding == ("true,192.168.1.0/24,192.168.1.1#53,example.lan",)
+
+
+def test_conditional_forwarding_accepts_single_label_domain():
+    # GIVEN a single-label domain
+    config = PiholeConfig.model_validate(
+        {"conditional_forwarding": "192.168.1.0/24,192.168.1.1,lan"}
+    )
+
+    # WHEN the entry is parsed
+    # THEN the single label is accepted
+    assert config.conditional_forwarding == ("true,192.168.1.0/24,192.168.1.1,lan",)
+
+
+def test_conditional_forwarding_lowercases_and_strips_one_trailing_dot():
+    # GIVEN uppercase domain with a trailing dot
+    config = PiholeConfig.model_validate(
+        {"conditional_forwarding": "192.168.1.0/24,192.168.1.1,HOME.ARPA."}
+    )
+
+    # WHEN the entry is parsed
+    # THEN the domain is lowercase without the trailing dot
+    assert config.conditional_forwarding == ("true,192.168.1.0/24,192.168.1.1,home.arpa",)
+
+
+def test_conditional_forwarding_canonicalises_addresses():
+    # GIVEN IPv6 with leading zeros and uppercase hex
+    config = PiholeConfig.model_validate(
+        {"conditional_forwarding": ("2001:0db8:0000::/32,2001:0DB8::1,LAN")}
+    )
+
+    # WHEN the entry is parsed
+    # THEN network, server and domain are canonical text
+    assert config.conditional_forwarding == ("true,2001:db8::/32,2001:db8::1,lan",)
+
+
+def test_conditional_forwarding_rejects_bare_cidr_address():
+    # GIVEN a CIDR field without a prefix length
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"conditional_forwarding": "192.168.1.1,192.168.1.1,lan"})
+
+    # THEN validation suggests /32 for one host and names the option
+    message = str(exc_info.value)
+    assert "conditional-forwarding" in message
+    assert "/32" in message
+
+
+def test_conditional_forwarding_rejects_non_cidr_network():
+    # GIVEN a CIDR field that is neither an address nor a network
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"conditional_forwarding": "not-a-cidr,192.168.1.1,lan"})
+
+    # THEN validation fails naming the option
+    assert "conditional-forwarding" in str(exc_info.value)
+
+
+def test_conditional_forwarding_rejects_bare_ipv6_cidr_address():
+    # GIVEN a bare IPv6 address without a prefix
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"conditional_forwarding": "2001:db8::1,192.168.1.1,lan"})
+
+    # THEN validation suggests the single-host prefix
+    message = str(exc_info.value)
+    assert "conditional-forwarding" in message
+    assert "/128" in message
+
+
+@pytest.mark.parametrize("cidr", ["0.0.0.0/0", "::/0"])
+def test_conditional_forwarding_rejects_prefix_zero(cidr: str):
+    # GIVEN a CIDR with prefix length 0
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"conditional_forwarding": f"{cidr},1.1.1.1,lan"})
+
+    # THEN validation rejects it naming the option and line
+    message = str(exc_info.value)
+    assert "conditional-forwarding" in message
+    assert "prefix length 0" in message
+
+
+@pytest.mark.parametrize("server", ["0.0.0.0", "::"])
+def test_conditional_forwarding_rejects_unspecified_server(server: str):
+    # GIVEN an unspecified server address
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"conditional_forwarding": f"192.168.1.0/24,{server},lan"})
+
+    # THEN validation rejects it naming the option and line
+    message = str(exc_info.value)
+    assert "conditional-forwarding" in message
+    assert "unspecified" in message
+
+
+def test_conditional_forwarding_rejects_host_bits_set():
+    # GIVEN a network with host bits set
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"conditional_forwarding": "192.168.1.13/24,192.168.1.1,lan"})
+
+    # THEN validation names the network address to write
+    message = str(exc_info.value)
+    assert "conditional-forwarding" in message
+    assert "192.168.1.0/24" in message
+
+
+def test_conditional_forwarding_rejects_invalid_prefix():
+    # GIVEN an out-of-range prefix length
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"conditional_forwarding": "192.168.1.0/33,192.168.1.1,lan"})
+
+    # THEN validation fails naming the option
+    assert "conditional-forwarding" in str(exc_info.value)
+
+
+def test_conditional_forwarding_rejects_domain_name_as_server():
+    # GIVEN a domain name in the server field
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate(
+            {"conditional_forwarding": "192.168.1.0/24,resolver.example,lan"}
+        )
+
+    # THEN validation fails naming the option
+    assert "conditional-forwarding" in str(exc_info.value)
+
+
+def test_conditional_forwarding_rejects_scoped_server_address():
+    # GIVEN a scoped IPv6 server address
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"conditional_forwarding": "fe80::/64,fe80::1%eth0,lan"})
+
+    # THEN validation fails naming the option
+    assert "conditional-forwarding" in str(exc_info.value)
+
+
+@pytest.mark.parametrize("port", ["0", "70000", "abc", ""])
+def test_conditional_forwarding_rejects_invalid_server_port(port: str):
+    # GIVEN an invalid or missing port
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate(
+            {"conditional_forwarding": f"192.168.1.0/24,192.168.1.1#{port},lan"}
+        )
+
+    # THEN validation fails naming the option
+    assert "conditional-forwarding" in str(exc_info.value)
+
+
+def test_conditional_forwarding_rejects_non_ascii_digit_port():
+    # GIVEN a Unicode digit that str.isdigit accepts but int rejects
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate(
+            {"conditional_forwarding": "192.168.1.0/24,192.168.1.1#\u2075,lan"}
+        )
+
+    # THEN the port validation message names the option
+    message = str(exc_info.value)
+    assert "conditional-forwarding" in message
+    assert "digits from 1 to 65535" in message
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "192.168.1.0/24,192.168.1.1",
+        "192.168.1.0/24,192.168.1.1,lan,extra",
+    ],
+    ids=["two-fields", "four-fields"],
+)
+def test_conditional_forwarding_rejects_wrong_field_count(line: str):
+    # GIVEN a line without exactly three fields
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"conditional_forwarding": line})
+
+    # THEN validation fails naming the option and line
+    message = str(exc_info.value)
+    assert "conditional-forwarding" in message
+    assert line in message
+
+
+def test_conditional_forwarding_rejects_non_ascii_domain():
+    # GIVEN a Kelvin sign that lowercases to ASCII "k"
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate(
+            {"conditional_forwarding": "192.168.1.0/24,192.168.1.1,\u212aan"}
+        )
+
+    # THEN validation fails before lowercasing can accept it
+    assert "conditional-forwarding" in str(exc_info.value)
+
+
+def test_conditional_forwarding_rejects_double_trailing_dot_domain():
+    # GIVEN a domain ending with two dots
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"conditional_forwarding": "192.168.1.0/24,192.168.1.1,lan.."})
+
+    # THEN validation fails naming the option
+    assert "conditional-forwarding" in str(exc_info.value)
+
+
+def test_conditional_forwarding_rejects_repeated_network_naming_both_lines():
+    # GIVEN two lines with the same network
+    first = "192.168.1.0/24,192.168.1.1,lan"
+    second = "192.168.1.0/24,9.9.9.9,other"
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"conditional_forwarding": f"{first}\n{second}"})
+
+    # THEN validation names both lines
+    message = str(exc_info.value)
+    assert "conditional-forwarding" in message
+    assert first in message
+    assert second in message
+
+
+def test_conditional_forwarding_rejects_duplicate_network_after_canonicalisation():
+    # GIVEN the same IPv6 network written two ways
+    first = "2001:0db8::/32,192.168.1.1,lan"
+    second = "2001:db8::/32,192.168.1.1,other"
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"conditional_forwarding": f"{first}\n{second}"})
+
+    # THEN the canonical network repeats
+    assert "conditional-forwarding" in str(exc_info.value)
+
+
+def test_conditional_forwarding_allows_same_domain_on_two_networks():
+    # GIVEN one domain served by two networks
+    config = PiholeConfig.model_validate(
+        {
+            "conditional_forwarding": (
+                "192.168.1.0/24,192.168.1.1,example.com\n192.168.2.0/24,192.168.2.1,example.com"
+            )
+        }
+    )
+
+    # WHEN the entries are parsed
+    # THEN both are accepted in order
+    assert config.conditional_forwarding == (
+        "true,192.168.1.0/24,192.168.1.1,example.com",
+        "true,192.168.2.0/24,192.168.2.1,example.com",
+    )
