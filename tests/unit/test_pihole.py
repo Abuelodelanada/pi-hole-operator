@@ -1791,6 +1791,65 @@ def test_apply_ftl_config_rev_servers_order_mismatch(
         workload.apply_ftl_config(PASSWORD, {"dns.revServers": (first, second)})
 
 
+def test_apply_ftl_config_dhcp_hosts_round_trip(
+    workload: pihole.Pihole,
+    snap_data: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # GIVEN a Pi-hole whose TOML holds the applied reservations list
+    write_cli_pw(snap_data, CLI_PW)
+    write_pihole_toml(
+        snap_data,
+        raw=(
+            "[dhcp]\nhosts = ["
+            '"aa:bb:cc:dd:ee:ff,192.168.1.50,pirunas", '
+            '"11:22:33:44:55:66,192.168.1.51"'
+            "]\n"
+        ),
+    )
+    api(
+        monkeypatch,
+        {**AUTH_OK, **LOGOUT_OK, "PATCH config": FakeResponse(200, {})},
+    )
+
+    # WHEN dhcp.hosts is applied as a tuple
+    workload.apply_ftl_config(
+        PASSWORD,
+        {
+            "dhcp.hosts": (
+                "aa:bb:cc:dd:ee:ff,192.168.1.50,pirunas",
+                "11:22:33:44:55:66,192.168.1.51",
+            )
+        },
+    )
+
+    # THEN the read-back passes — the TOML list matches the tuple
+
+
+def test_apply_ftl_config_dhcp_hosts_order_mismatch(
+    workload: pihole.Pihole,
+    snap_data: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # GIVEN dhcp.hosts entries stored in a different order
+    first = "aa:bb:cc:dd:ee:ff,192.168.1.50,pirunas"
+    second = "11:22:33:44:55:66,192.168.1.51"
+    write_cli_pw(snap_data, CLI_PW)
+    write_pihole_toml(
+        snap_data,
+        raw=f'[dhcp]\nhosts = ["{second}", "{first}"]\n',
+    )
+    api(
+        monkeypatch,
+        {**AUTH_OK, **LOGOUT_OK, "PATCH config": FakeResponse(200, {})},
+    )
+
+    # WHEN dhcp.hosts is applied in the opposite order
+    # THEN the read-back catches the order mismatch
+    with pytest.raises(pihole.PiholeError, match=r"dhcp\.hosts"):
+        workload.apply_ftl_config(PASSWORD, {"dhcp.hosts": (first, second)})
+
+
 def test_apply_ftl_config_upstreams_mismatch(
     workload: pihole.Pihole,
     snap_data: pathlib.Path,
@@ -3803,6 +3862,78 @@ def test_rev_servers_non_string_member_is_none(workload: pihole.Pihole, snap_dat
 
     # WHEN the fact is read
     result = workload.rev_servers()
+
+    # THEN it is None
+    assert result is None
+
+
+def test_dhcp_hosts_reads_list_from_toml(workload: pihole.Pihole, snap_data: pathlib.Path):
+    """dhcp_hosts turns a TOML list of strings into a tuple."""
+    # GIVEN a pihole.toml with two reservations
+    write_pihole_toml(
+        snap_data,
+        raw=(
+            "[dhcp]\nhosts = ["
+            '"aa:bb:cc:dd:ee:ff,192.168.1.50,pirunas", '
+            '"11:22:33:44:55:66,192.168.1.51"'
+            "]\n"
+        ),
+    )
+
+    # WHEN the fact is read
+    result = workload.dhcp_hosts()
+
+    # THEN the tuple preserves order
+    assert result == (
+        "aa:bb:cc:dd:ee:ff,192.168.1.50,pirunas",
+        "11:22:33:44:55:66,192.168.1.51",
+    )
+
+
+def test_dhcp_hosts_absent_is_none(workload: pihole.Pihole, snap_data: pathlib.Path):
+    """dhcp_hosts returns None when dhcp.hosts is absent."""
+    # GIVEN a readable pihole.toml without dhcp.hosts
+    write_pihole_toml(snap_data, raw="[dhcp]\nactive = false\n")
+
+    # WHEN the fact is read
+    result = workload.dhcp_hosts()
+
+    # THEN it is None
+    assert result is None
+
+
+def test_dhcp_hosts_missing_toml_is_none(workload: pihole.Pihole):
+    """dhcp_hosts returns None when pihole.toml does not exist."""
+    # GIVEN no pihole.toml
+    # WHEN the fact is read
+    result = workload.dhcp_hosts()
+
+    # THEN it is None
+    assert result is None
+
+
+def test_dhcp_hosts_not_a_list_is_none(workload: pihole.Pihole, snap_data: pathlib.Path):
+    """dhcp_hosts returns None when dhcp.hosts is not a list."""
+    # GIVEN a pihole.toml where dhcp.hosts is a string
+    write_pihole_toml(
+        snap_data,
+        raw='[dhcp]\nhosts = "aa:bb:cc:dd:ee:ff,192.168.1.50,pirunas"\n',
+    )
+
+    # WHEN the fact is read
+    result = workload.dhcp_hosts()
+
+    # THEN it is None
+    assert result is None
+
+
+def test_dhcp_hosts_non_string_member_is_none(workload: pihole.Pihole, snap_data: pathlib.Path):
+    """dhcp_hosts returns None when a list member is not a string."""
+    # GIVEN a pihole.toml where a hosts member is an integer
+    write_pihole_toml(snap_data, raw="[dhcp]\nhosts = [123]\n")
+
+    # WHEN the fact is read
+    result = workload.dhcp_hosts()
 
     # THEN it is None
     assert result is None

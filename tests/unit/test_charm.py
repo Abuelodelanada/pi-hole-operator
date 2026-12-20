@@ -1158,6 +1158,106 @@ def test_unset_conditional_forwarding_reports_active_note(
     )
 
 
+def test_config_changed_with_dhcp_reservations_flows_to_intent(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+):
+    # GIVEN a machine with dhcp-reservations set
+    state_in = dataclasses.replace(
+        base_state,
+        config={"dhcp-reservations": "AA-BB-CC-DD-EE-FF,192.168.1.50,Pirunas"},
+    )
+
+    # WHEN the config-changed event fires
+    ctx.run(ctx.on.config_changed(), state_in)
+
+    # THEN the canonical reservation reaches apply_ftl_config as a tuple
+    mock_pihole.apply_ftl_config.assert_called_once_with(
+        password=ADMIN_PASSWORD,
+        config={"dhcp.hosts": ("aa:bb:cc:dd:ee:ff,192.168.1.50,pirunas",)},
+    )
+
+
+def test_empty_list_dhcp_reservations_flows_to_intent(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+):
+    # GIVEN a machine holding a reservation and dhcp-reservations=[]
+    mock_pihole.dhcp_hosts.return_value = ("aa:bb:cc:dd:ee:ff,192.168.1.50,pirunas",)
+    state_in = dataclasses.replace(base_state, config={"dhcp-reservations": "[]"})
+
+    # WHEN the config-changed event fires
+    ctx.run(ctx.on.config_changed(), state_in)
+
+    # THEN apply_ftl_config receives an empty tuple for dhcp.hosts
+    mock_pihole.apply_ftl_config.assert_called_once_with(
+        password=ADMIN_PASSWORD, config={"dhcp.hosts": ()}
+    )
+
+
+def test_invalid_dhcp_reservations_blocks_the_unit(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+):
+    # GIVEN a machine with an invalid dhcp-reservations value
+    state_in = dataclasses.replace(
+        base_state,
+        config={"dhcp-reservations": "aa:bb:cc:dd:ee,192.168.1.50"},
+    )
+
+    # WHEN the config-changed event fires
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
+
+    # THEN the unit is Blocked naming the option, and nothing converges
+    assert isinstance(state_out.unit_status, testing.BlockedStatus)
+    assert "dhcp-reservations" in state_out.unit_status.message
+    mock_pihole.apply_ftl_config.assert_not_called()
+
+
+def test_unset_dhcp_reservations_never_sends_the_key(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+):
+    # GIVEN reservations the operator did not ask the charm to manage
+    mock_pihole.dhcp_hosts.return_value = ("aa:bb:cc:dd:ee:ff,192.168.1.50,pirunas",)
+
+    # WHEN config-changed fires with dhcp-reservations unset
+    state_out = ctx.run(ctx.on.config_changed(), base_state)
+
+    # THEN the workload never receives dhcp.hosts
+    assert isinstance(state_out.unit_status, ops.ActiveStatus)
+    mock_pihole.apply_ftl_config.assert_not_called()
+
+
+def test_unset_dhcp_reservations_reports_active_note(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+):
+    # GIVEN a machine holding unmanaged DHCP reservations
+    mock_pihole.dhcp_hosts.return_value = ("aa:bb:cc:dd:ee:ff,192.168.1.50,pirunas",)
+
+    # WHEN status is collected
+    state_out = ctx.run(ctx.on.update_status(), base_state)
+
+    # THEN the unit is Active carrying the reservations note
+    assert isinstance(state_out.unit_status, ops.ActiveStatus)
+    assert state_out.unit_status.message == (
+        "DHCP reservations are set on the unit but not managed "
+        "(dhcp-reservations is empty); setting dhcp-reservations replaces them all, "
+        "so include any you want to keep, or set dhcp-reservations=[] to remove them"
+    )
+
+
 def test_config_changed_with_ntp_enabled_applies_set_ntp_server(
     ctx: testing.Context[charm.PiholeCharm],
     base_state: testing.State,

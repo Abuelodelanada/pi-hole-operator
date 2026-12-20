@@ -579,7 +579,8 @@ at FTL tag v6.7 (`src/config/config.c`): `dns.upstreams`, `dns.listeningMode`,
 `dns.dnssec`, `dns.domain.name`, `dns.revServers`, `ntp.sync.active`,
 `ntp.ipv4.active`, `ntp.ipv6.active`, `misc.nice`, `dhcp.start`, `dhcp.end`,
 `dhcp.router`, `dhcp.netmask`, `dhcp.active`, and `webserver.tls.cert`;
-`dns.blocking.active` and `dns.hosts` do not.
+`dns.blocking.active` and `dns.hosts` do not. `dhcp.hosts` carries the flag and
+was added to this list on 2026-12-20, when the charm began to write it.
 
 **Measured 2026-12-18 on LXD, snap revision 1495:** across in-place restarts in
 `FTL.log`, `Restarting FTL:` to the new `FTL started on` line took 1.32–1.61 s,
@@ -750,6 +751,97 @@ dnsmasq-config restart. With `upstream-dns=1.1.1.1`, `example.org` and
 `example.com` and `www.example.com` timed out. The charm rejects unspecified
 server addresses (`0.0.0.0` and `::`); the cited dnsmasq source check is
 IPv4-only.
+
+### 7.2.11 `dhcp.hosts` is a restart-flagged JSON list of static DHCP hosts
+
+**Source-verified 2026-12-20 against FTL tag v6.7:** `dhcp.hosts` is a
+`CONF_JSON_STRING_ARRAY` defaulting to an empty array, validated by
+`validate_array_no_newline`, and flagged `FLAG_RESTART_FTL`
+(`src/config/config.c` lines 864–870). Its validator checks only that the value
+is an array of strings without newline characters (`src/config/validator.c`
+lines 810–854); FTL stores the strings verbatim (`src/config/toml_writer.c`
+lines 113–119 sanitises only `dns.hosts`). A changed entry sets
+`dnsmasq_changed`, runs `write_dnsmasq_config(..., true, ...)` before replying,
+and restarts FTL with reason `dnsmasq config changed`
+(`src/api/config.c` lines 809–811, 835–842). The generated dnsmasq
+configuration emits `dhcp-host=<entry>` for each string, but only inside the
+`if(conf->dhcp.active.v.b)` block (`src/config/dnsmasq_config.c` lines 681,
+759–770): while DHCP is disabled the value is stored in `pihole.toml` and the
+generated configuration carries no `dhcp-host` line.
+
+dnsmasq parses `dhcp-host` in `src/dnsmasq/option.c` case `'G'` (lines
+4009–4242): a colon-bearing token goes through `parse_hex` as a hardware
+address (line 4125), an IPv4 address through `inet_pton` (line 4139), and a
+duplicate IPv4 address is rejected while loading the configuration with
+`duplicate dhcp-host IP address` (lines 4146–4157). The parser does not reject
+unusable IPv4 classes there; FTL's array validator checks only the array shape
+and newline characters, so rejecting the unspecified, multicast, loopback, and
+limited broadcast (`255.255.255.255`) addresses is the charm's own usability
+rule.
+
+A third field is first tested as a lease time or control keyword: its trailing
+`s`, `m`, `h`, `d`, or `w` (either case) is stripped, and if the remainder is
+all digits the field sets a lease time and no hostname (lines 4164–4235).
+`infinite` sets an infinite lease (lines 4202–4206), and `ignore` sets
+`CONFIG_DISABLE` (lines 4207–4208). Otherwise the field reaches the hostname
+branch and is checked with `legal_hostname` (`src/dnsmasq/util.c` lines
+218–245, which accepts a leading digit and permits `-` and `_` after the first
+character but only checks the first label when a dot is present); a field that
+merely starts with a digit followed by a letter, such as `1a`, reaches that
+branch and is accepted. `strip_hostname` splits at the first dot
+(`src/dnsmasq/dhcp-common.c` lines 251–263); a single-label hostname therefore
+has a NULL config domain, and the lease receives `get_domain(...)` as its
+domain (`src/dnsmasq/domain.c` lines 245–253, `src/dnsmasq/rfc2131.c` lines
+1713–1714) and forms `<hostname>.<domain>` (`src/dnsmasq/lease.c` lines
+1062–1098). FTL writes `domain=<name>` only when `dns.domain.name` is non-empty
+(`src/config/dnsmasq_config.c` around line 642); its default is `lan`
+(`src/config/config.c` lines 607–613). A reservation with a short hostname
+therefore gets whatever the unit holds in `dns.domain.name` (`lan` by default)
+without the charm expanding the stored string; when `dns.domain.name` is empty,
+FTL writes no `domain=` line.
+
+The charm's accepted set is a strict subset of FTL plus dnsmasq: exactly a
+six-octet hex MAC with one consistent colon or hyphen separator, canonicalised
+to lowercase colons; an IPv4 address with the unspecified, multicast, loopback
+and limited broadcast addresses rejected; an optional ASCII lowercase
+single-label hostname with no dot (so the charm rejects underscores, wildcards,
+hardware-type prefixes, other separators, dotted names, and the lease-time or
+control forms `12`/`12h`/`12s`/`infinite`/`ignore`); and uniqueness by canonical
+MAC, canonical IPv4, and lowercased hostname, which FTL's array validator does
+not check. The charm rejects a repeated hostname because dnsmasq gives a name
+to one client at a time, so one of the two clients would be left without a
+name. The charm sends `<mac>,<ip>` or `<mac>,<ip>,<hostname>` in written order,
+so the byte-for-byte read-back holds because FTL does not rewrite the list.
+
+**Source-verified 2026-12-20 against FTL tag v6.7:** FTL emits no `dhcp-host=`
+line unless `dhcp.active` is true (`src/config/dnsmasq_config.c` around line
+681; the emission block is lines 759–770). dnsmasq skips a host entry whose
+address is outside every range's subnet in `is_config_in_context`
+(`src/dnsmasq/dhcp-common.c` around lines 361–366), which tests
+`is_same_net(config->addr, context->start, context->netmask)` (line 362). A
+reservation outside the pool's subnet is therefore not matched: the client gets
+a dynamic lease and no name while the unit stays `active`. An address outside
+the dynamic range but inside the subnet is still matched.
+
+**Source-read 2026-12-20 against FTL tag v6.7 (not observed at runtime):** in
+`lease_set_hostname` (`src/dnsmasq/lease.c` lines 1062–1154), a name arriving
+with `auth` set — the configuration path passes `auth=1` in
+`lease_update_from_configs` (line 271) and for `dhcp-host` names in
+`src/dnsmasq/rfc2131.c` (lines 800–807, 1713–1714) — searches existing leases
+for an equal hostname (lines 1101–1113) and calls `kill_name(lease_tmp)` on the
+other lease (line 1136). `kill_name` blanks that lease's `hostname` and `fqdn`
+(lines 1010–1030). A lease name therefore belongs to one client at a time and
+moves to whichever client most recently requested or renewed its lease when
+configured names collide. This is read from the source, not observed at
+runtime.
+
+**Live-verified 2026-12-20 on a deployed unit (revision 1495):** with
+`dhcp.active = false`, a `PATCH /api/config` carrying the reservation list
+returned 200 and `pihole.toml` stored it in order; changing the list restarted
+FTL in place for `dnsmasq config changed` (`cli_pw` rotated, MainPID
+unchanged); `[]` cleared the list; and an out-of-band value stayed in place
+while the charm reported the `Active` note. FTL therefore does not refuse
+`dhcp.hosts` while DHCP is disabled.
 
 ### 7.3 `snap-check` exit codes
 

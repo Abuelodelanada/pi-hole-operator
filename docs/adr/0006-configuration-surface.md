@@ -25,6 +25,7 @@
 **Amended:** 2026-12-19 — §2.14 bounds the strict-subset rationale (prefix 0 and unspecified servers), records single-label and same-domain server-group behaviour, and records the reverse-only restriction and duplicate-rule consequence.
 **Amended:** 2026-12-19 — §2.14 records the mandatory-domain restriction as a deliberate cost left possible to extend, and the duplicate-rule consequence for dnsmasq server groups.
 **Amended:** 2026-12-19 — §2.14 corrected: an entry without a domain forwards reverse lookups and single-label names but not a named domain, superseding the earlier "reverse-only restriction" wording; the unspecified-server rejection carries its own reason, separate from prefix 0.
+**Amended:** 2026-12-20 — §2.1 gains `dhcp-reservations`, and §2.15 records whole-list ownership of `dhcp.hosts`, `[]` as managed empty, canonicalisation and duplicate rules, single-label hostname handling without stored expansion, rejection of dnsmasq lease-time/control forms and repeated hostnames, the charm's unusable-IPv4 exclusions, the DHCP-enabled pool-subnet check, the local domain from `dns.domain.name` (`lan` by default), and the rejected alternatives.
 **Related:** [ADR-0001: Charm Scope and Specification](0001-charm-scope-and-specification.md), [ADR-0004: FTL Configuration Mechanism](0004-ftl-configuration-mechanism.md), [ADR-0007: Admin Password Handling](0007-admin-password-handling.md), [ADR-0011: TLS Certificates for the Admin UI](0011-tls-certificates-for-the-admin-ui.md)
 
 ---
@@ -67,6 +68,7 @@ re-added.
 | `local-domain` | string (DNS domain, normalised to lowercase) | No charm owns the local DNS suffix and no relation interface exists for it; a Juju space does not express a DNS suffix; an out-of-band `snap set` is not deployment shape — it is untracked configuration, and the charm needs the suffix as its own input for the local DNS naming follow-ups in [BACKLOG.md](../BACKLOG.md). Empty means unmanaged. See §2.12. |
 | `local-dns-records` | string (one `<IP> <HOSTNAME>` per line) | Names of infrastructure no charm manages; no `dns_record` requirer is deployed here (see §2.13); a Juju space does not express records; out-of-band UI/API edits are undeclarative and lost on recreate. Empty means unmanaged; `[]` removes all records. See §2.13. |
 | `conditional-forwarding` | string (one `<CIDR>,<SERVER>,<DOMAIN>` per line) | Which server answers for which subnet and domain is network data no charm owns; no relation interface covers forwarding a zone to a server (`dns_record` is for address records); a Juju space does not express it; entries added by hand in the UI are undeclarative and lost on recreate. Empty means unmanaged; `[]` removes every entry. See §2.14. |
+| `dhcp-reservations` | string (one `<MAC>,<IP>[,<HOSTNAME>]` per line) | Static DHCP lease reservations pin a MAC to an address and optional name; no relation interface owns reservations, a Juju space does not express them, and entries added by hand are undeclarative and lost on recreate. Empty means unmanaged; `[]` removes every reservation. See §2.15. |
 
 `pydantic` parses all of these via `self.load_config(PiholeConfig,
 errors="blocked")`. Dashes map to underscores automatically, `Field(alias=...)` is
@@ -493,6 +495,84 @@ changing the option briefly interrupts DNS for the restart; the charm's accepted
 set is a strict subset of FTL's syntax (always enabled, CIDR prefix mandatory
 and non-zero, server must be an IP address and not unspecified, domain mandatory
 and lowercase, port 1–65535).
+
+### 2.15 `dhcp-reservations` owns the whole `dhcp.hosts` list
+
+`dhcp-reservations` is a multiline string, default empty. Each non-blank line is
+`<MAC>,<IP>[,<HOSTNAME>]`, trimmed and comma-split into two or three fields; the
+charm stores entries in written order as `<mac>,<ip>` or
+`<mac>,<ip>,<hostname>`. MAC must be exactly six hex octets separated by colons
+or hyphens, using one separator style; it is lowercased and canonicalised to
+colons. Wrong octet counts, wildcards, other separators, mixed separators, and a
+hardware-type prefix are rejected. IP must be an IPv4 address, canonicalised by
+`ipaddress.IPv4Address`; the unspecified address, multicast, loopback, and the
+limited broadcast address are rejected. Those exclusions are the charm's own:
+FTL's validator checks only array shape and newlines, and dnsmasq's parser only
+syntax-checks with `inet_pton`
+([snap-constraints §7.2.11](../snap-constraints.md)). HOSTNAME is optional:
+non-ASCII input is rejected, the value is lowercased, and it must be a single
+label; a dotted name is rejected with a message to omit the domain because the
+local domain is added for DHCP clients. A bare number with an optional time unit
+(`s`, `m`, `h`, `d`, or `w`), `infinite`, and `ignore` are rejected as
+hostnames: dnsmasq's `dhcp-host` parser reads those third fields as a lease time
+or a control keyword and leaves the host unnamed or unserved, while FTL stores
+the string verbatim ([snap-constraints §7.2.11](../snap-constraints.md)). A name
+that merely starts with a digit followed by a letter, such as `1a`, stays
+accepted because dnsmasq routes it to the hostname branch.
+
+The hostname is stored short and is never expanded in `pihole.toml`; dnsmasq
+adds whatever the unit holds in `dns.domain.name` to the DHCP client's lease,
+`lan` by default; when `dns.domain.name` is empty, no `domain=` line is written
+([snap-constraints §7.2.11](../snap-constraints.md)). A canonical MAC, a
+canonical IP, and a lowercased hostname may each appear once; the second line is
+rejected naming both lines. A repeated hostname is rejected because dnsmasq
+gives a name to one client at a time, so one of the two clients would be left
+without a name ([snap-constraints §7.2.11](../snap-constraints.md)). Empty means
+**unmanaged**: the charm never writes `dhcp.hosts` and leaves what is on the
+unit. The literal `[]` means **managed empty**, removing every reservation. When
+set, the charm owns
+`dhcp.hosts` as a whole list through the existing FTL-API config path: setting
+the option replaces every reservation on the unit, including entries added by
+hand.
+
+When DHCP is enabled, each reservation address must be inside the pool's subnet
+derived from `dhcp-range-start` and `dhcp-netmask`, using the same subnet
+membership test as the router check; a later pool change that leaves an
+existing reservation outside the subnet is rejected. An address outside the
+dynamic range but inside the subnet is served normally. When DHCP is disabled
+the address is not checked. The rule exists because FTL emits no `dhcp-host`
+line unless DHCP is active (`src/config/dnsmasq_config.c` around line 681 and
+the emission block around lines 759–770), while dnsmasq skips a host entry
+whose address is outside every range's subnet
+(`src/dnsmasq/dhcp-common.c` around lines 361–366); such a client gets a
+dynamic lease and no name while the unit stays `Active`
+([snap-constraints §7.2.11](../snap-constraints.md)). Reservations take effect
+only when DHCP is enabled: the value is stored in `pihole.toml`, and FTL emits
+no `dhcp-host` line until `dhcp.active` is true. The key rides the existing
+`_drifted_config` PATCH, not `_dhcp_steps`, so the first-enable order (pool
+PATCH before `dhcp.active`, §2.9) is unchanged. Changing it restarts FTL in
+place because `dhcp.hosts` carries `FLAG_RESTART_FTL`; no separate outcome is
+needed.
+
+Approach (A), chosen: a config option for static DHCP reservations, because the
+operator owns which MAC receives which address and name.
+
+Rejected alternatives:
+
+- **A relation.** No relation interface owns DHCP lease reservations; a
+  `dns_record` interface is for address records, not DHCP reservations.
+- **Entries added by hand in the UI.** Undeclarative and lost when the unit is
+  recreated; the charm cannot reconcile drift or carry them across a deployment.
+
+Consequences: clearing the option leaves the reservations on the unit and the
+status reports them ([ADR-0005 §2.3](0005-status-semantics-and-failure-handling.md));
+changing the option briefly interrupts DNS for the restart; the charm's accepted
+set is a strict subset of FTL plus dnsmasq syntax (MAC format and separator
+fixed, IPv4 only with the unspecified, multicast, loopback and limited
+broadcast addresses rejected, reservations inside the pool's subnet when DHCP
+is enabled, a single lowercase label for the optional hostname with dnsmasq
+lease-time/control forms rejected, no duplicate MAC, IP, or hostname, and no
+lease time, tags, client id, or `ignore` fields).
 
 ---
 

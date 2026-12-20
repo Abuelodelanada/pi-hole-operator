@@ -149,6 +149,9 @@ DNS_HOSTS_KEY = "dns.hosts"
 REV_SERVERS_KEY = "dns.revServers"
 """The FTL config key that holds conditional forwarding entries."""
 
+DHCP_HOSTS_KEY = "dhcp.hosts"
+"""The FTL config key that holds static DHCP host reservations."""
+
 # -- Exporter constants. See ADR-0008 §2.2. ---------------------------
 
 EXPORTER_SNAP_NAME = "pihole-exporter"
@@ -419,6 +422,7 @@ class SnapPresent:
     local_domain: str | None
     dns_hosts: tuple[str, ...] | None
     rev_servers: tuple[str, ...] | None
+    dhcp_hosts: tuple[str, ...] | None
     exporter: ExporterState = ExporterAbsent()
 
 
@@ -445,6 +449,7 @@ class PiholeIntent:
     local_domain: str | None = None
     local_dns_records: tuple[str, ...] | None = None
     conditional_forwarding: tuple[str, ...] | None = None
+    dhcp_reservations: tuple[str, ...] | None = None
     tls: TLSIntent = TLSOff()
     exporter_needed: bool = False
 
@@ -864,6 +869,13 @@ class PiholeFacts(Protocol):
         """
         ...
 
+    def dhcp_hosts(self) -> tuple[str, ...] | None:
+        """``dhcp.hosts`` as pihole.toml holds it.
+
+        None when the file cannot answer.
+        """
+        ...
+
     def machine_ipv4_addresses(self) -> frozenset[str] | None:
         """The IPv4 addresses on this machine's non-loopback interfaces.
 
@@ -1034,6 +1046,7 @@ def _fetch(
         local_domain=pihole.local_domain(),
         dns_hosts=pihole.dns_hosts(),
         rev_servers=pihole.rev_servers(),
+        dhcp_hosts=pihole.dhcp_hosts(),
         exporter=ExporterAbsent()
         if exporter_revision is None
         else ExporterPresent(
@@ -1292,6 +1305,8 @@ def _drifted_config(
         and state.rev_servers != intent.conditional_forwarding
     ):
         drifted.append((REV_SERVERS_KEY, intent.conditional_forwarding))
+    if intent.dhcp_reservations is not None and state.dhcp_hosts != intent.dhcp_reservations:
+        drifted.append((DHCP_HOSTS_KEY, intent.dhcp_reservations))
     return tuple(drifted)
 
 
@@ -1591,14 +1606,35 @@ def unmanaged_conditional_forwarding_message(
     )
 
 
+def unmanaged_dhcp_reservations_message(
+    state: SnapPresent,
+    intent: PiholeIntent,
+) -> str | None:
+    """Name DHCP reservations the charm is not managing.
+
+    None when the intent manages the key, or the unit holds no
+    reservation or cannot answer. See ADR-0005 §2.3.
+    """
+    if intent.dhcp_reservations is not None:
+        return None
+    if not state.dhcp_hosts:
+        return None
+    return (
+        "DHCP reservations are set on the unit but not managed "
+        "(dhcp-reservations is empty); setting dhcp-reservations replaces them all, "
+        "so include any you want to keep, or set dhcp-reservations=[] to remove them"
+    )
+
+
 def unmanaged_status_notes(state: SnapPresent, intent: PiholeIntent) -> str | None:
-    """Compose domain, records and forwarding notes."""
+    """Compose domain, records, forwarding and reservation notes."""
     notes = [
         note
         for note in (
             unmanaged_local_domain_message(state, intent),
             unmanaged_local_dns_records_message(state, intent),
             unmanaged_conditional_forwarding_message(state, intent),
+            unmanaged_dhcp_reservations_message(state, intent),
         )
         if note is not None
     ]

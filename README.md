@@ -89,6 +89,22 @@ juju config pi-hole conditional-forwarding=$'192.168.1.0/24,192.168.1.165,lan'
 The server can carry a port, as in `192.168.1.165#5353`. The literal `[]`
 removes every entry.
 
+**DHCP reservations** (`dhcp-reservations`). Pins a DHCP client to an IPv4
+address and an optional name, one `<MAC>,<IP>[,<HOSTNAME>]` entry per line:
+
+```sh
+juju config pi-hole dhcp-reservations=$'aa:bb:cc:dd:ee:ff,192.168.1.50,pirunas\n11:22:33:44:55:66,192.168.1.51'
+```
+
+MAC addresses use six hex octets with colons or hyphens, and the address is an
+IPv4 address (the unspecified, multicast, loopback and limited broadcast
+addresses are rejected). A hostname is a single name without a domain, not a
+bare number with an optional time unit, `infinite`, or `ignore`: the local
+domain in `dns.domain.name` is added for DHCP clients (whatever the unit holds,
+`lan` by default). Each MAC, IP and hostname may appear once. Reservations take
+effect only when DHCP is enabled; with DHCP enabled, each address must be inside
+the pool's subnet. The literal `[]` removes every reservation.
+
 Setting any of these options replaces everything the unit holds for that
 setting, including entries added by hand in the web interface. After you clear
 one and entries remain on the unit, the unit stays active and its status says
