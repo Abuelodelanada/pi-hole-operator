@@ -702,8 +702,9 @@ the domain with `valid_domain`; the server field also accepts a domain. The
 charm's accepted set is a strict subset: always `true`, the CIDR prefix
 required and non-zero, the server an IP address (not unspecified) with optional
 `#port` from 1 to 65535, and a lowercase ASCII domain required. FTL's own
-validator accepts prefix 0 (`src/config/validator.c` lines 529–535 reject only
-negative prefix lengths), but prefix 0 is rejected by the charm because
+validator accepts prefix 0 (`src/config/validator.c` lines 529–535 reject
+negative lengths and lengths above 32 for IPv4 or 128 for IPv6), but prefix 0 is
+rejected by the charm because
 dnsmasq's parser requires a prefix of at least 1 (`src/dnsmasq/option.c` lines
 1169–1170 for IPv4 and 1255–1256 for IPv6), and FTL runs that syntax test in
 `write_dnsmasq_config` before sending the PATCH response (`src/api/config.c`
@@ -727,8 +728,10 @@ generator stops marking that domain local around lines 643–668: it writes no
 `NXDOMAIN`. This is the behaviour the conditional-forwarding option relies on,
 and it does not require `local-domain` to be managed.
 
-**Live-verified 2026-12-19 on a deployed unit (revision 1495), out of band
-through the API with no charm config:** `PATCH /api/config` with
+**Live-verified 2026-12-19 on a deployed unit (revision 1495):** the entry was
+written out of band through the API (not through charm config), while the
+unit's general upstream was set through the charm's `upstream-dns` option.
+`PATCH /api/config` with
 `dns.revServers = ["true,192.168.0.0/24,0.0.0.0,example.com"]` returned 200;
 `pihole.toml` stored the entry verbatim; `dnsmasq.conf` emitted
 `rev-server=192.168.0.0/24,0.0.0.0`, `server=/example.com/0.0.0.0`, and
@@ -737,8 +740,16 @@ nameserver error. With `upstream-dns=1.1.1.1`, DNS still answered through the
 general upstream; with `upstream-dns=192.0.2.1`, `example.com` and
 `www.example.com` timed out. dnsmasq discards an IPv4 server of `0.0.0.0` at
 startup (`src/dnsmasq/network.c` lines 1614–1620, "0.0.0.0 is nothing"), so the
-stored entry is accepted and silently useless; the charm rejects unspecified
-server addresses (`0.0.0.0` and `::`).
+stored entry is accepted and silently useless. The same out-of-band API check
+with `true,192.168.0.0/24,::,example.com` returned 200, stored the entry
+verbatim, and emitted `rev-server=192.168.0.0/24,::`,
+`server=/example.com/::`, and `server=//::`; `FTL.log` recorded only the
+dnsmasq-config restart. With `upstream-dns=1.1.1.1`, `example.org` and
+`www.example.org` still answered through the general upstream while
+`example.com` and `www.example.com` timed out; with `upstream-dns=192.0.2.1`,
+`example.com` and `www.example.com` timed out. The charm rejects unspecified
+server addresses (`0.0.0.0` and `::`); the cited dnsmasq source check is
+IPv4-only.
 
 ### 7.3 `snap-check` exit codes
 

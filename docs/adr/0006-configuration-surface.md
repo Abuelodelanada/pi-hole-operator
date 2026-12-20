@@ -24,6 +24,7 @@
 **Amended:** 2026-12-19 — §2.1 gains `conditional-forwarding`, and §2.14 records whole-list ownership of `dns.revServers`, `[]` as managed empty, the canonicalisation and duplicate-network rules, and the rejected alternatives.
 **Amended:** 2026-12-19 — §2.14 bounds the strict-subset rationale (prefix 0 and unspecified servers), records single-label and same-domain server-group behaviour, and records the reverse-only restriction and duplicate-rule consequence.
 **Amended:** 2026-12-19 — §2.14 records the mandatory-domain restriction as a deliberate cost left possible to extend, and the duplicate-rule consequence for dnsmasq server groups.
+**Amended:** 2026-12-19 — §2.14 corrected: an entry without a domain forwards reverse lookups and single-label names but not a named domain, superseding the earlier "reverse-only restriction" wording; the unspecified-server rejection carries its own reason, separate from prefix 0.
 **Related:** [ADR-0001: Charm Scope and Specification](0001-charm-scope-and-specification.md), [ADR-0004: FTL Configuration Mechanism](0004-ftl-configuration-mechanism.md), [ADR-0007: Admin Password Handling](0007-admin-password-handling.md), [ADR-0011: TLS Certificates for the Admin UI](0011-tls-certificates-for-the-admin-ui.md)
 
 ---
@@ -458,8 +459,10 @@ needed.
 The strict subset is bounded for reasons, not just conservatism: a prefix of 0
 is rejected because dnsmasq rejects it during the syntax test FTL runs before
 replying to the PATCH, which would turn it into a generic push-failure
-`Blocked`; an unspecified server (`0.0.0.0` or `::`) is rejected because the API
-accepts and stores it while dnsmasq silently discards the server
+`Blocked`. An unspecified server (`0.0.0.0` or `::`) is rejected for a different
+reason: FTL accepts and stores the entry, but it cannot serve — `0.0.0.0` was
+observed on a unit to be stored while dnsmasq silently discards it, and `::`
+was observed on a unit to be stored while lookups for its domain time out
 ([snap-constraints §7.2.10](../snap-constraints.md)). Every entry also emits
 `server=//<target>` for single-label names; all such servers form one dnsmasq
 group, so with several entries any configured server may answer any single-label
@@ -468,10 +471,11 @@ dnsmasq all servers listed for a domain form one group, so a domain that appears
 on two networks is answered by either target for every client, not by the server
 of the client's own subnet ([snap-constraints §7.2.10](../snap-constraints.md)).
 Deliberate restriction: FTL accepts an entry without a domain, which forwards
-only reverse lookups; the option does not offer that form, keeps the line
-`<CIDR>,<SERVER>,<DOMAIN>`, and rejects two-field lines. The cost is that an
-operator who wants only reverse lookups forwarded has no valid input; leaving
-the domain optional is a possible extension.
+reverse lookups and single-label names but not a named domain; the option does
+not offer that form, keeps the line `<CIDR>,<SERVER>,<DOMAIN>`, and rejects
+two-field lines. The cost is that an operator who wants only reverse lookups
+forwarded has no valid input; leaving the domain optional is a possible
+extension.
 
 Approach (A), chosen: a config option for the forwarding map, because the
 operator owns which server answers for which subnet and domain.

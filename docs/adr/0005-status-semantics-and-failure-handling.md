@@ -12,6 +12,7 @@
 **Amended:** 2026-12-17 — §2.3 records the unmanaged local DNS records note as `Active` with a message naming both remedies; `Blocked` and `Maintenance` still take precedence.
 **Amended:** 2026-12-18 — §2.8 records that the API-down `Blocked` is reported only after the bounded restart window, per [ADR-0004 §5.7](0004-ftl-configuration-mechanism.md).
 **Amended:** 2026-12-19 — §2.3 adds the unmanaged conditional-forwarding note as `Active` with a message naming both remedies; `Blocked` and `Maintenance` still take precedence.
+**Amended:** 2026-12-19 — §2.3 precedence prose names `local-dns-records` and includes the conditional-forwarding note.
 **Related:** [ADR-0001: Charm Scope and Specification](0001-charm-scope-and-specification.md), [ADR-0003: Reconciler and Functional Core](0003-reconciler-and-functional-core.md), [ADR-0004: FTL Configuration Mechanism](0004-ftl-configuration-mechanism.md)
 
 ---
@@ -135,8 +136,8 @@ ops.BlockedStatus(
 | snap store transient failure | **retry ~3× in-hook, then raise** | genuinely transient — but see §2.9, which constrains *when* raising is safe |
 | a bug in our own code | **let it raise** | it *is* an error; the traceback is the point |
 
-A `Blocked` or `Maintenance` status still wins over the unmanaged local-domain
-and local-records messages.
+A `Blocked` or `Maintenance` status still wins over the unmanaged
+`local-domain`, `local-dns-records`, and `conditional-forwarding` messages.
 
 **The bias is toward Blocked, and the reason is specific rather than stylistic:
 keeping the unit removable is a correctness requirement.**

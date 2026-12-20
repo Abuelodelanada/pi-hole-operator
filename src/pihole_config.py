@@ -256,12 +256,14 @@ class PiholeConfig(pydantic.BaseModel):
         default=None,
         description=(
             "Conditional forwarding entries, one per line as '<CIDR>,<SERVER>,<DOMAIN>'. "
-            "<CIDR> must include the prefix length; <SERVER> is an IP address optionally "
-            "followed by '#<port>'. Empty means the charm does not manage dns.revServers; "
-            "the literal [] removes every entry. Setting this option replaces all entries on "
-            "the unit, including entries added by hand. Every entry also sends single-label "
-            "names to its server; with several entries any of the configured servers may "
-            "answer them. Changing it restarts the DNS resolver briefly."
+            "<CIDR> must include the prefix length, and the prefix length must not be 0; "
+            "<SERVER> is an IP address, optionally followed by '#<port>' where the port is "
+            "from 1 to 65535, and must not be the unspecified address (0.0.0.0 or ::). Empty "
+            "means the charm does not manage dns.revServers; the literal [] removes every "
+            "entry. Setting this option replaces all entries on the unit, including entries "
+            "added by hand. Every entry also sends single-label names to its server; with "
+            "several entries any of the configured servers may answer them. Changing it "
+            "restarts the DNS resolver briefly."
         ),
     )
 
