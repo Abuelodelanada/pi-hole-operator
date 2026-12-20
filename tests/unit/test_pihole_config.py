@@ -579,6 +579,106 @@ def test_dhcp_disabled_with_partial_pool_passes():
     assert fields["dhcp_pool"] is None
 
 
+def test_dhcp_reservation_inside_subnet_outside_range_is_accepted():
+    # GIVEN a reservation inside the pool's subnet but outside its range
+    config = PiholeConfig.model_validate(
+        {
+            "dhcp_enabled": True,
+            "dns_listening_mode": "ALL",
+            "dhcp_range_start": "192.168.1.10",
+            "dhcp_range_end": "192.168.1.50",
+            "dhcp_router": "192.168.1.1",
+            "dhcp_netmask": "255.255.255.0",
+            "dhcp_reservations": "aa:bb:cc:dd:ee:ff,192.168.1.99,pirunas",
+        }
+    )
+
+    # THEN the reservation is accepted
+    assert config.dhcp_reservations == ("aa:bb:cc:dd:ee:ff,192.168.1.99,pirunas",)
+
+
+def test_dhcp_reservation_outside_pool_subnet_is_rejected_with_remedy():
+    # GIVEN a reservation outside the pool's subnet
+    line = "aa:bb:cc:dd:ee:ff,10.0.0.50,pirunas"
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate(
+            {
+                "dhcp_enabled": True,
+                "dns_listening_mode": "ALL",
+                "dhcp_range_start": "192.168.1.10",
+                "dhcp_range_end": "192.168.1.50",
+                "dhcp_router": "192.168.1.1",
+                "dhcp_netmask": "255.255.255.0",
+                "dhcp_reservations": line,
+            }
+        )
+
+    # THEN validation names the option, line, address, subnet and remedy
+    message = str(exc_info.value)
+    assert "dhcp-reservations" in message
+    assert line in message
+    assert "10.0.0.50" in message
+    assert "192.168.1.0/24" in message
+    assert "move the reservation into the pool's subnet" in message
+
+
+def test_dhcp_reservation_outside_pool_subnet_is_accepted_when_disabled():
+    # GIVEN the same outside-subnet reservation with DHCP disabled
+    line = "aa:bb:cc:dd:ee:ff,10.0.0.50,pirunas"
+    config = PiholeConfig.model_validate(
+        {
+            "dhcp_enabled": False,
+            "dhcp_range_start": "192.168.1.10",
+            "dhcp_range_end": "192.168.1.50",
+            "dhcp_router": "192.168.1.1",
+            "dhcp_netmask": "255.255.255.0",
+            "dhcp_reservations": line,
+        }
+    )
+
+    # THEN the address is not checked against the pool
+    assert config.dhcp_reservations == (line,)
+
+
+def test_dhcp_pool_change_leaving_reservation_outside_subnet_is_rejected():
+    # GIVEN a reservation valid in the original pool's subnet
+    line = "aa:bb:cc:dd:ee:ff,192.168.1.99,pirunas"
+    original = PiholeConfig.model_validate(
+        {
+            "dhcp_enabled": True,
+            "dns_listening_mode": "ALL",
+            "dhcp_range_start": "192.168.1.10",
+            "dhcp_range_end": "192.168.1.50",
+            "dhcp_router": "192.168.1.1",
+            "dhcp_netmask": "255.255.255.0",
+            "dhcp_reservations": line,
+        }
+    )
+    assert original.dhcp_reservations == (line,)
+
+    # WHEN the pool moves to another subnet
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate(
+            {
+                "dhcp_enabled": True,
+                "dns_listening_mode": "ALL",
+                "dhcp_range_start": "192.168.2.10",
+                "dhcp_range_end": "192.168.2.50",
+                "dhcp_router": "192.168.2.1",
+                "dhcp_netmask": "255.255.255.0",
+                "dhcp_reservations": line,
+            }
+        )
+
+    # THEN validation rejects the stale reservation naming the new
+    # subnet
+    message = str(exc_info.value)
+    assert "dhcp-reservations" in message
+    assert line in message
+    assert "192.168.2.0/24" in message
+    assert "move the reservation into the pool's subnet" in message
+
+
 # -- Stage 9: local-dns-records validation. ----------------------------
 
 
@@ -1189,3 +1289,367 @@ def test_conditional_forwarding_allows_same_domain_on_two_networks():
         "true,192.168.1.0/24,192.168.1.1,example.com",
         "true,192.168.2.0/24,192.168.2.1,example.com",
     )
+
+
+# -- Stage 9: dhcp-reservations validation. ---------------------------
+
+RESERVATION = "aa:bb:cc:dd:ee:ff,192.168.1.50,pirunas"
+OTHER_RESERVATION = "11:22:33:44:55:66,192.168.1.51"
+
+
+def test_dhcp_reservations_default_empty_is_none():
+    # GIVEN the default dhcp-reservations (empty)
+    config = PiholeConfig()
+
+    # WHEN intent_fields is called
+    fields = dict(config.intent_fields())
+
+    # THEN the charm manages no reservations
+    assert config.dhcp_reservations is None
+    assert fields["dhcp_reservations"] is None
+
+
+def test_dhcp_reservations_none_is_none():
+    # GIVEN None as dhcp_reservations (Juju may send None)
+    config = PiholeConfig.model_validate({"dhcp_reservations": None})
+
+    # WHEN the model is constructed
+    # THEN it normalises to unmanaged
+    assert config.dhcp_reservations is None
+
+
+def test_dhcp_reservations_blank_lines_only_is_none():
+    # GIVEN a value with no non-blank lines
+    config = PiholeConfig.model_validate({"dhcp_reservations": "\n  \n"})
+
+    # WHEN the model is constructed
+    # THEN it is unmanaged
+    assert config.dhcp_reservations is None
+
+
+def test_dhcp_reservations_empty_list_literal_is_managed_empty():
+    # GIVEN the literal [] with surrounding whitespace
+    config = PiholeConfig.model_validate({"dhcp_reservations": "  []  "})
+
+    # WHEN intent_fields is called
+    fields = dict(config.intent_fields())
+
+    # THEN the charm manages an empty list
+    assert config.dhcp_reservations == ()
+    assert fields["dhcp_reservations"] == ()
+
+
+def test_dhcp_reservations_canonicalises_mac_and_hostname():
+    # GIVEN uppercase, mixed separators and a short hostname
+    config = PiholeConfig.model_validate(
+        {
+            "dhcp_reservations": (
+                "AA:BB:CC:DD:EE:FF,192.168.1.50,PIRUNAS\n11-22-33-44-55-66,192.168.1.51"
+            )
+        }
+    )
+
+    # WHEN the model is constructed
+    # THEN MACs use lowercase colon form, hostnames lowercase, and
+    # entries stay in written order
+    assert config.dhcp_reservations == (
+        "aa:bb:cc:dd:ee:ff,192.168.1.50,pirunas",
+        "11:22:33:44:55:66,192.168.1.51",
+    )
+
+
+def test_dhcp_reservations_trims_fields_and_ignores_blank_lines():
+    # GIVEN whitespace around fields and blank lines
+    config = PiholeConfig.model_validate(
+        {
+            "dhcp_reservations": (
+                "\n  AA-BB-CC-DD-EE-FF , 192.168.1.50 , Pirunas \n\n"
+                "  11:22:33:44:55:66 , 192.168.1.51 \n"
+            )
+        }
+    )
+
+    # WHEN the entries are parsed
+    # THEN fields are trimmed and blank lines ignored
+    assert config.dhcp_reservations == (
+        "aa:bb:cc:dd:ee:ff,192.168.1.50,pirunas",
+        "11:22:33:44:55:66,192.168.1.51",
+    )
+
+
+def test_dhcp_reservations_does_not_expand_hostname_with_local_domain():
+    # GIVEN a local domain and a short reservation hostname
+    config = PiholeConfig.model_validate(
+        {
+            "local_domain": "home.arpa",
+            "dhcp_reservations": "AA:BB:CC:DD:EE:FF,192.0.2.10,Nas",
+        }
+    )
+
+    # WHEN the reservation is parsed
+    # THEN the hostname is stored short; the local domain is added only
+    # when DHCP clients receive the reservation
+    assert config.dhcp_reservations == ("aa:bb:cc:dd:ee:ff,192.0.2.10,nas",)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "aa:bb:cc:dd:ee:ff",
+        "aa:bb:cc:dd:ee:ff,192.168.1.50,pirunas,extra",
+    ],
+    ids=["one-field", "four-fields"],
+)
+def test_dhcp_reservations_rejects_wrong_field_count(line: str):
+    # GIVEN a line without two or three fields
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"dhcp_reservations": line})
+
+    # THEN validation fails naming the option and line
+    message = str(exc_info.value)
+    assert "dhcp-reservations" in message
+    assert line in message
+
+
+@pytest.mark.parametrize(
+    "mac",
+    [
+        "aa:bb:cc:dd:ee",
+        "01:aa:bb:cc:dd:ee:ff",
+        "aa:bb:cc:dd:ee:gg",
+        "aa:bb:cc:dd:ee:*",
+        "aa.bb.cc.dd.ee.ff",
+        "aabbccddeeff",
+        "aa:bb-cc:dd:ee:ff",
+    ],
+    ids=[
+        "five-octets",
+        "hardware-type-prefix",
+        "non-hex",
+        "wildcard",
+        "other-separator",
+        "no-separator",
+        "mixed-separator",
+    ],
+)
+def test_dhcp_reservations_rejects_invalid_mac(mac: str):
+    # GIVEN a malformed MAC address
+    line = f"{mac},192.168.1.50"
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"dhcp_reservations": line})
+
+    # THEN validation fails naming the option and line
+    message = str(exc_info.value)
+    assert "dhcp-reservations" in message
+    assert line in message
+
+
+@pytest.mark.parametrize(
+    "address",
+    ["::1", "192.168.1", "999.1.1.1", "192.168.1.50/24"],
+)
+def test_dhcp_reservations_rejects_invalid_ipv4(address: str):
+    # GIVEN a field that is not an IPv4 address
+    line = f"aa:bb:cc:dd:ee:ff,{address}"
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"dhcp_reservations": line})
+
+    # THEN validation fails naming the option and line
+    message = str(exc_info.value)
+    assert "dhcp-reservations" in message
+    assert line in message
+
+
+def test_dhcp_reservations_rejects_dotted_hostname_naming_the_omit_domain_rule():
+    # GIVEN a hostname carrying a domain
+    line = "aa:bb:cc:dd:ee:ff,192.168.1.50,pirunas.lan"
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"dhcp_reservations": line})
+
+    # THEN validation says to omit the domain because the local domain
+    # is added for DHCP clients
+    message = str(exc_info.value)
+    assert "dhcp-reservations" in message
+    assert line in message
+    assert "omit the domain" in message
+    assert "local domain" in message
+
+
+def test_dhcp_reservations_rejects_non_ascii_hostname():
+    # GIVEN a Kelvin sign that lowercases to ASCII "k"
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate(
+            {"dhcp_reservations": "aa:bb:cc:dd:ee:ff,192.168.1.50,\u212aan"}
+        )
+
+    # THEN validation fails before lowercasing can accept it
+    assert "dhcp-reservations" in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "hostname",
+    [
+        "",
+        "-nas",
+        "nas_",
+        "a" * 64,
+        "nas lan",
+        "123",
+        "12s",
+        "12m",
+        "12h",
+        "12d",
+        "12w",
+        "123H",
+        "infinite",
+        "ignore",
+        "INFINITE",
+    ],
+    ids=[
+        "empty",
+        "leading-hyphen",
+        "underscore",
+        "overlong",
+        "space",
+        "bare-number",
+        "seconds",
+        "minutes",
+        "hours",
+        "days",
+        "weeks",
+        "uppercase-hours",
+        "infinite",
+        "ignore",
+        "uppercase-infinite",
+    ],
+)
+def test_dhcp_reservations_rejects_invalid_hostname(hostname: str):
+    # GIVEN an invalid optional hostname
+    line = f"aa:bb:cc:dd:ee:ff,192.168.1.50,{hostname}"
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"dhcp_reservations": line})
+
+    # THEN validation fails naming the option and line
+    message = str(exc_info.value)
+    assert "dhcp-reservations" in message
+    assert line in message
+
+
+@pytest.mark.parametrize(
+    "hostname",
+    ["123", "12h", "12s", "12m", "12d", "12w", "infinite", "ignore"],
+)
+def test_dhcp_reservations_rejects_dnsmasq_lease_and_control_names(hostname: str):
+    # GIVEN a third field dnsmasq reads as lease time or control
+    line = f"aa:bb:cc:dd:ee:ff,192.168.1.50,{hostname}"
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"dhcp_reservations": line})
+
+    # THEN validation says the third field is a name and names the shape
+    message = str(exc_info.value)
+    assert "dhcp-reservations" in message
+    assert line in message
+    assert "third field" in message
+    assert "time unit" in message
+    assert "infinite" in message
+    assert "ignore" in message
+    assert "not names here" in message
+
+
+@pytest.mark.parametrize("hostname", ["1a", "3com", "12x"])
+def test_dhcp_reservations_accepts_hostname_starting_with_digit_then_letter(hostname: str):
+    # GIVEN a name starting with a digit followed by a letter;
+    # dnsmasq's parser breaks on the letter and routes it to
+    # legal_hostname, which accepts a leading digit
+    line = f"aa:bb:cc:dd:ee:ff,192.168.1.50,{hostname}"
+    config = PiholeConfig.model_validate({"dhcp_reservations": line})
+
+    # WHEN the entry is parsed
+    # THEN the name stays accepted and unchanged
+    assert config.dhcp_reservations == (f"aa:bb:cc:dd:ee:ff,192.168.1.50,{hostname}",)
+
+
+@pytest.mark.parametrize(
+    ("address", "reason"),
+    [
+        ("0.0.0.0", "unspecified address"),
+        ("127.0.0.1", "loopback address"),
+        ("127.0.0.53", "loopback address"),
+        ("224.0.0.1", "multicast address"),
+        ("239.255.255.250", "multicast address"),
+        ("255.255.255.255", "broadcast address"),
+    ],
+)
+def test_dhcp_reservations_rejects_unusable_address(address: str, reason: str):
+    # GIVEN an IPv4 address that cannot be leased to a client
+    line = f"aa:bb:cc:dd:ee:ff,{address}"
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"dhcp_reservations": line})
+
+    # THEN validation rejects it with the specific reason
+    message = str(exc_info.value)
+    assert "dhcp-reservations" in message
+    assert line in message
+    assert reason in message
+
+
+def test_dhcp_reservations_rejects_repeated_mac_naming_both_lines():
+    # GIVEN two lines with the same MAC, one normalised differently
+    first = "AA:BB:CC:DD:EE:FF,192.168.1.50,pirunas"
+    second = "aa-bb-cc-dd-ee-ff,192.168.1.51,other"
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"dhcp_reservations": f"{first}\n{second}"})
+
+    # THEN validation names both lines and the repeated MAC
+    message = str(exc_info.value)
+    assert "dhcp-reservations" in message
+    assert first in message
+    assert second in message
+    assert "repeat MAC" in message
+
+
+def test_dhcp_reservations_rejects_repeated_ip_naming_both_lines():
+    # GIVEN two lines with the same IP
+    first = "aa:bb:cc:dd:ee:ff,192.168.1.50,pirunas"
+    second = "11:22:33:44:55:66,192.168.1.50,other"
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"dhcp_reservations": f"{first}\n{second}"})
+
+    # THEN validation names both lines and the repeated IP
+    message = str(exc_info.value)
+    assert "dhcp-reservations" in message
+    assert first in message
+    assert second in message
+    assert "repeat IP" in message
+
+
+def test_dhcp_reservations_rejects_repeated_hostname_naming_both_lines():
+    # GIVEN two lines with the same hostname
+    first = "aa:bb:cc:dd:ee:ff,192.168.1.50,nas"
+    second = "11:22:33:44:55:66,192.168.1.51,nas"
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"dhcp_reservations": f"{first}\n{second}"})
+
+    # THEN validation names both lines and explains the unique name
+    message = str(exc_info.value)
+    assert "dhcp-reservations" in message
+    assert first in message
+    assert second in message
+    assert "repeat hostname nas" in message
+    assert "one client at a time" in message
+    assert "without a name" in message
+
+
+def test_dhcp_reservations_rejects_repeated_hostname_after_lowercasing():
+    # GIVEN two lines whose hostnames differ only in letter case
+    first = "aa:bb:cc:dd:ee:ff,192.168.1.50,Nas"
+    second = "11:22:33:44:55:66,192.168.1.51,nAs"
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"dhcp_reservations": f"{first}\n{second}"})
+
+    # THEN validation sees the repeated lowercased hostname
+    message = str(exc_info.value)
+    assert "dhcp-reservations" in message
+    assert first in message
+    assert second in message
+    assert "repeat hostname nas" in message

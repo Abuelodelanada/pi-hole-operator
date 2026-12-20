@@ -267,3 +267,22 @@ config:
         names to its server; with several entries any of the configured
         servers may answer them. Changing it restarts the DNS resolver
         briefly.
+    dhcp-reservations:
+      type: string
+      default: ""
+      description: |
+        DHCP reservations, one per line as '<MAC>,<IP>[,<HOSTNAME>]'. MAC
+        uses six hex octets separated by colons or hyphens, using one
+        separator style; MAC letters are converted to lowercase and stored
+        with colon separators. IP is an IPv4 address; the unspecified,
+        multicast, loopback and limited broadcast addresses are rejected.
+        Empty means the charm does not manage dhcp.hosts; the literal []
+        removes every reservation. Setting this option replaces all
+        reservations on the unit, including ones added by hand.
+        Reservations take effect only when DHCP is enabled; with DHCP
+        enabled, each address must be inside the pool's subnet. HOSTNAME is
+        a single name, not a bare number with an optional time unit,
+        'infinite', or 'ignore'; hostname letters are converted to
+        lowercase. The local domain in dns.domain.name (whatever the unit
+        holds, 'lan' by default) is added to it. Each MAC, IP and HOSTNAME
+        may appear once. Changing it restarts the DNS resolver briefly.

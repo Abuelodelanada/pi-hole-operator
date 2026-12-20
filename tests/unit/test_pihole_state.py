@@ -15,6 +15,7 @@ import pytest
 from pihole_config import PiholeConfig
 from pihole_state import (
     API_READY_TIMEOUT,
+    DHCP_HOSTS_KEY,
     EXPORTER_SNAP_REVISIONS,
     FTL_DEFAULT_TLS_CERT,
     LOCAL_DOMAIN_KEY,
@@ -128,6 +129,7 @@ def converged(**overrides: object) -> SnapPresent:
         local_domain=None,
         dns_hosts=None,
         rev_servers=None,
+        dhcp_hosts=None,
     )
     return dataclasses.replace(state, **overrides)
 
@@ -172,6 +174,7 @@ class FactsStub:
     local_domain_value: str | None = None
     dns_hosts_value: tuple[str, ...] | None = None
     rev_servers_value: tuple[str, ...] | None = None
+    dhcp_hosts_value: tuple[str, ...] | None = None
     exporter_rev: str | None = None
     exporter_pinned: str | None = None
     exporter_active_value: bool = False
@@ -312,6 +315,11 @@ class FactsStub:
         """Report the configured dns.revServers sequence."""
         self.reads.append("rev_servers")
         return self.rev_servers_value
+
+    def dhcp_hosts(self) -> tuple[str, ...] | None:
+        """Report the configured dhcp.hosts sequence."""
+        self.reads.append("dhcp_hosts")
+        return self.dhcp_hosts_value
 
     def exporter_revision(self) -> str | None:
         """Report the installed exporter revision."""
@@ -575,6 +583,7 @@ def test_fetch_reads_every_fact_exactly_once():
         "blocking_enabled",
         "connected_plugs",
         "dhcp_active",
+        "dhcp_hosts",
         "dhcp_pool",
         "dns_hosts",
         "dnssec_enabled",
@@ -1061,6 +1070,169 @@ def test_fetch_populates_conditional_forwarding():
 
     # THEN the tuple lands in the snapshot
     assert state == converged(rev_servers=(FORWARDING_ENTRY,))
+
+
+# -- Stage 9: dhcp-reservations drift. ---------------------------------
+
+RESERVATION = "aa:bb:cc:dd:ee:ff,192.168.1.50,pirunas"
+OTHER_RESERVATION = "11:22:33:44:55:66,192.168.1.51,other"
+
+
+def test_managed_dhcp_reservations_with_absent_state_yields_set_ftl_config():
+    # GIVEN a managed reservation and unreadable dhcp.hosts
+    intent = PiholeIntent(admin_password=PASSWORD, dhcp_reservations=(RESERVATION,))
+    state = converged(dhcp_hosts=None)
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN the reservation is applied via the API
+    assert outcomes == (
+        SetFTLConfig(password=PASSWORD, config=((DHCP_HOSTS_KEY, (RESERVATION,)),)),
+    )
+
+
+def test_managed_dhcp_reservations_with_different_state_yields_set_ftl_config():
+    # GIVEN a managed reservation and a different observed list
+    intent = PiholeIntent(admin_password=PASSWORD, dhcp_reservations=(RESERVATION,))
+    state = converged(dhcp_hosts=(OTHER_RESERVATION,))
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN the reservation is applied via the API
+    assert outcomes == (
+        SetFTLConfig(password=PASSWORD, config=((DHCP_HOSTS_KEY, (RESERVATION,)),)),
+    )
+
+
+def test_managed_empty_dhcp_reservations_with_entries_yields_set_ftl_config():
+    # GIVEN a managed empty list and a unit holding reservations
+    intent = PiholeIntent(admin_password=PASSWORD, dhcp_reservations=())
+    state = converged(dhcp_hosts=(RESERVATION,))
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN the reservations are cleared via the API
+    assert outcomes == (SetFTLConfig(password=PASSWORD, config=((DHCP_HOSTS_KEY, ()),)),)
+
+
+def test_managed_empty_dhcp_reservations_with_no_entries_is_converged():
+    # GIVEN a managed empty list and a unit holding no reservations
+    intent = PiholeIntent(admin_password=PASSWORD, dhcp_reservations=())
+    state = converged(dhcp_hosts=())
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN nothing happens
+    assert outcomes == (Noop(),)
+
+
+def test_dhcp_reservations_order_change_yields_set_ftl_config():
+    # GIVEN the same reservations in a different written order
+    intent = PiholeIntent(
+        admin_password=PASSWORD,
+        dhcp_reservations=(OTHER_RESERVATION, RESERVATION),
+    )
+    state = converged(dhcp_hosts=(RESERVATION, OTHER_RESERVATION))
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN the order change is applied via the API
+    assert outcomes == (
+        SetFTLConfig(
+            password=PASSWORD,
+            config=((DHCP_HOSTS_KEY, (OTHER_RESERVATION, RESERVATION)),),
+        ),
+    )
+
+
+def test_matching_dhcp_reservations_is_converged():
+    # GIVEN a managed reservation equal to the observed list
+    intent = PiholeIntent(admin_password=PASSWORD, dhcp_reservations=(RESERVATION,))
+    state = converged(dhcp_hosts=(RESERVATION,))
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN nothing happens
+    assert outcomes == (Noop(),)
+
+
+def test_unmanaged_dhcp_reservations_never_emits_the_key():
+    # GIVEN unmanaged reservations and a unit holding reservations
+    state = converged(dhcp_hosts=(RESERVATION,))
+
+    # WHEN the plan is computed
+    outcomes = compute(state, INTENT)
+
+    # THEN no SetFTLConfig carries dhcp.hosts
+    assert outcomes == (Noop(),)
+    assert not any(
+        key == DHCP_HOSTS_KEY
+        for outcome in outcomes
+        if isinstance(outcome, SetFTLConfig)
+        for key, _ in outcome.config
+    )
+
+
+def test_fetch_populates_dhcp_reservations():
+    # GIVEN a machine whose pihole.toml holds reservations
+    facts = FactsStub(dhcp_hosts_value=(RESERVATION,))
+
+    # WHEN the world is read
+    state = fetch(facts, PASSWORD)
+
+    # THEN the tuple lands in the snapshot
+    assert state == converged(dhcp_hosts=(RESERVATION,))
+
+
+def test_dhcp_reservations_apply_while_dhcp_is_disabled():
+    # GIVEN a machine with DHCP disabled and no reservations
+    intent = PiholeIntent(admin_password=PASSWORD, dhcp_reservations=(RESERVATION,))
+    state = converged(dhcp_active=False, dhcp_hosts=())
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN dhcp.hosts is applied without touching dhcp.active
+    assert outcomes == (
+        SetFTLConfig(password=PASSWORD, config=((DHCP_HOSTS_KEY, (RESERVATION,)),)),
+    )
+
+
+def test_dhcp_reservations_drift_preserves_pool_before_active_order():
+    # GIVEN a machine where DHCP is about to be enabled and
+    # dhcp.hosts also drifts
+    state = converged(
+        dhcp_active=False,
+        dhcp_pool=None,
+        dhcp_hosts=(),
+        machine_ipv4_addresses=frozenset({"192.168.1.5"}),
+    )
+    intent = PiholeIntent(
+        admin_password=PASSWORD,
+        dhcp_enabled=True,
+        dhcp_pool=DHCP_POOL,
+        dhcp_reservations=(RESERVATION,),
+    )
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN dhcp.hosts rides the initial _drifted_config PATCH, and the
+    # DHCP pool PATCH still strictly precedes dhcp.active. The new key
+    # cannot disturb that order because it is not part of _dhcp_steps.
+    set_ftls = [o for o in outcomes if isinstance(o, SetFTLConfig)]
+    reservation_step = next(o for o in set_ftls if any(k == DHCP_HOSTS_KEY for k, _ in o.config))
+    pool_step = next(o for o in set_ftls if any(k == "dhcp.start" for k, _ in o.config))
+    active_step = next(o for o in set_ftls if any(k == "dhcp.active" for k, _ in o.config))
+    assert set_ftls.index(reservation_step) < set_ftls.index(pool_step)
+    assert set_ftls.index(pool_step) < set_ftls.index(active_step)
+    assert outcomes[-1] == WaitForDhcpBind()
 
 
 def test_local_domain_change_reexpands_short_records_in_one_patch():
@@ -2507,24 +2679,122 @@ def test_unmanaged_conditional_forwarding_note_yields_to_blocked():
     )
 
 
+UNMANAGED_RESERVATIONS_NOTE = (
+    "DHCP reservations are set on the unit but not managed "
+    "(dhcp-reservations is empty); setting dhcp-reservations replaces them all, "
+    "so include any you want to keep, or set dhcp-reservations=[] to remove them"
+)
+
+
+def test_unmanaged_dhcp_reservations_reports_active_message():
+    # GIVEN an unmanaged intent and a unit holding reservations
+    state = converged(dhcp_hosts=(RESERVATION,))
+
+    # WHEN the status is decided
+    report = status_plan(state, INTENT, None)
+
+    # THEN the Active status carries the reservations note
+    assert report == ReportThenDiagnose(statuses=(Active(message=UNMANAGED_RESERVATIONS_NOTE),))
+
+
+def test_unmanaged_empty_dhcp_reservations_is_plain_active():
+    # GIVEN an unmanaged intent and a unit holding no reservations
+    state = converged(dhcp_hosts=())
+
+    # WHEN the status is decided
+    report = status_plan(state, INTENT, None)
+
+    # THEN it is plain Active with no note
+    assert report == ReportThenDiagnose(statuses=(Active(),))
+
+
+def test_unmanaged_unknown_dhcp_reservations_is_plain_active():
+    # GIVEN an unmanaged intent and unreadable dhcp.hosts
+    state = converged(dhcp_hosts=None)
+
+    # WHEN the status is decided
+    report = status_plan(state, INTENT, None)
+
+    # THEN it is plain Active with no note
+    assert report == ReportThenDiagnose(statuses=(Active(),))
+
+
+def test_managed_dhcp_reservations_never_reports_the_note():
+    # GIVEN an intent that manages reservations, even a different list
+    intent = PiholeIntent(
+        admin_password=PASSWORD,
+        dhcp_reservations=(OTHER_RESERVATION,),
+    )
+    state = converged(dhcp_hosts=(RESERVATION,))
+
+    # WHEN the status is decided
+    report = status_plan(state, intent, None)
+
+    # THEN the reservations note does not appear
+    assert report == ReportThenDiagnose(statuses=(Active(),))
+
+
+def test_managed_empty_dhcp_reservations_never_reports_the_note():
+    # GIVEN an empty managed intent and reservations on the unit
+    intent = PiholeIntent(admin_password=PASSWORD, dhcp_reservations=())
+    state = converged(dhcp_hosts=(RESERVATION,))
+
+    # WHEN the status is decided
+    report = status_plan(state, intent, None)
+
+    # THEN the unmanaged reservations note does not appear
+    assert report == ReportThenDiagnose(statuses=(Active(),))
+
+
+def test_unmanaged_dhcp_reservations_note_yields_to_maintenance():
+    # GIVEN unmanaged reservations while FTL is down
+    state = converged(dhcp_hosts=(RESERVATION,), ftl_enabled=False, ftl_active=False)
+
+    # WHEN the status is decided
+    report = status_plan(state, INTENT, None)
+
+    # THEN Maintenance wins over the note
+    assert report == Report(statuses=(Maintenance("starting the Pi-hole FTL daemon"),))
+
+
+def test_unmanaged_dhcp_reservations_note_yields_to_blocked():
+    # GIVEN unmanaged reservations while the API is down
+    state = converged(dhcp_hosts=(RESERVATION,), api_ready=False)
+
+    # WHEN the status is decided
+    report = status_plan(state, INTENT, None)
+
+    # THEN Blocked wins over the note
+    assert report == ReportThenDiagnose(
+        statuses=(
+            Blocked(
+                "FTL is running but its HTTP API on port 80 is not answering; "
+                "check the webserver lines in FTL.log on the machine"
+            ),
+        )
+    )
+
+
 def test_unmanaged_notes_compose_deterministically():
-    # GIVEN all three unmanaged notes present
+    # GIVEN every unmanaged note present
     state = converged(
         local_domain="pepito.lan",
         dns_hosts=(RECORD,),
         rev_servers=(FORWARDING_ENTRY,),
+        dhcp_hosts=(RESERVATION,),
     )
 
     # WHEN the status is decided
     report = status_plan(state, INTENT, None)
 
-    # THEN domain, records and forwarding notes join with "; "
+    # THEN domain, records, forwarding and reservation notes join
+    # with "; "
     assert report == ReportThenDiagnose(
         statuses=(
             Active(
                 message=(
                     f"{UNMANAGED_DOMAIN_NOTE}; {UNMANAGED_RECORDS_NOTE}; "
-                    f"{UNMANAGED_FORWARDING_NOTE}"
+                    f"{UNMANAGED_FORWARDING_NOTE}; {UNMANAGED_RESERVATIONS_NOTE}"
                 )
             ),
         )

@@ -146,6 +146,7 @@ def mock_pihole(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     mock.local_domain.return_value = None
     mock.dns_hosts.return_value = None
     mock.rev_servers.return_value = None
+    mock.dhcp_hosts.return_value = None
     mock.exporter_revision.return_value = None
     mock.exporter_pinned_revision.return_value = pihole_state.EXPORTER_SNAP_REVISIONS["amd64"]
     mock.exporter_active.return_value = False

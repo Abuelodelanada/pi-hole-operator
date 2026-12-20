@@ -159,6 +159,11 @@ def set_rev_servers_out_of_band(juju: jubilant.Juju, entries: list[str]) -> None
     _patch_ftl_config_out_of_band(juju, {"dns": {"revServers": entries}})
 
 
+def set_dhcp_hosts_out_of_band(juju: jubilant.Juju, entries: list[str]) -> None:
+    """Set dhcp.hosts through the FTL API, not charm config."""
+    _patch_ftl_config_out_of_band(juju, {"dhcp": {"hosts": entries}})
+
+
 def wait_for_dns(
     deployed: jubilant.Juju,
     qtype: str,

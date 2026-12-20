@@ -96,10 +96,11 @@ Ordered by estimated value — user impact against implementation risk.
 8. **Password rotation on a schedule** via `secret_rotate` — non-deferrable, so it
    needs its own handler. (ADR-0007)
 9. **`app_pwhash`** for non-2FA-aware API clients. No demand yet. (ADR-0007)
-10. **Local DNS naming options** — follow-up configuration for the local DNS
-    domain: local CNAMEs, DHCP hostname reservations, and an extra-dnsmasq-lines
-    escape hatch. Deferred rather than added alongside `local-domain`, which is
-    the input all of them need. **Trigger:**
+10. **Local DNS naming options** — remaining follow-up configuration for the
+    local DNS domain: local CNAMEs and an extra-dnsmasq-lines escape hatch.
+    DHCP hostname reservations landed separately as `dhcp-reservations`
+    (ADR-0006 §2.15). Deferred rather than added alongside `local-domain`,
+    which is the input both still need. **Trigger:**
     [Abuelodelanada/pi-hole-operator#20](https://github.com/Abuelodelanada/pi-hole-operator/issues/20)
     (`local-domain`) has landed. (ADR-0006 §2.12)
 
@@ -146,6 +147,16 @@ worth doing:
   multi-machine LXD model with a shared bridge. **Trigger:** a test topology
   that can attach two units and a DHCP client to one LXD bridge is available.
   (ADR-0006 §2.14)
+- **DHCP reservations are exercised with DHCP disabled in the integration
+  suite.** A real DHCP client receiving a reserved lease with its name under
+  the local domain needs a multi-machine LXD model with a shared bridge and port
+  67 free; the unit tests cover parsing, while the integration module covers
+  storage and the in-place restart, and hostname completion is source
+  verification. The same topology should also exercise a
+  repeated configured hostname (or a client name colliding with a reservation)
+  to confirm at runtime that the name moves to the most recent client and the
+  other lease is left without it. **Trigger:** a test topology that can attach
+  a DHCP client to a bridge with port 67 free is available. (ADR-0006 §2.15)
 - **The DHCP plugs stay connected after DHCP is disabled** — a retained
   capability on machines that once served DHCP, accepted by decision because a
   connected plug is passive and re-enabling reconnects via drift (ADR-0006

@@ -13,6 +13,7 @@
 **Amended:** 2026-12-18 — §2.8 records that the API-down `Blocked` is reported only after the bounded restart window, per [ADR-0004 §5.7](0004-ftl-configuration-mechanism.md).
 **Amended:** 2026-12-19 — §2.3 adds the unmanaged conditional-forwarding note as `Active` with a message naming both remedies; `Blocked` and `Maintenance` still take precedence.
 **Amended:** 2026-12-19 — §2.3 precedence prose names `local-dns-records` and includes the conditional-forwarding note.
+**Amended:** 2026-12-20 — §2.3 adds the unmanaged dhcp-reservations note as `Active` with a message naming both remedies; `Blocked` and `Maintenance` still take precedence.
 **Related:** [ADR-0001: Charm Scope and Specification](0001-charm-scope-and-specification.md), [ADR-0003: Reconciler and Functional Core](0003-reconciler-and-functional-core.md), [ADR-0004: FTL Configuration Mechanism](0004-ftl-configuration-mechanism.md)
 
 ---
@@ -131,13 +132,15 @@ ops.BlockedStatus(
 | DNS answering, a non-default or disabled local domain on the unit, `local-domain` empty | **`Active` with a message** naming the observed state and the available remedies (or that the option cannot disable a domain) | nothing is broken; the charm has merely stopped managing the key ([ADR-0006 §2.12](0006-configuration-surface.md)) |
 | DNS answering, local DNS records on the unit, `local-dns-records` empty | **`Active` with a message** naming the records state and both remedies | nothing is broken; the charm has merely stopped managing `dns.hosts` ([ADR-0006 §2.13](0006-configuration-surface.md)) |
 | DNS answering, conditional forwarding entries on the unit, `conditional-forwarding` empty | **`Active` with a message** naming the entries state and both remedies | nothing is broken; the charm has merely stopped managing `dns.revServers` ([ADR-0006 §2.14](0006-configuration-surface.md)) |
+| DNS answering, DHCP reservations on the unit, `dhcp-reservations` empty | **`Active` with a message** naming the reservations state and both remedies | nothing is broken; the charm has merely stopped managing `dhcp.hosts` ([ADR-0006 §2.15](0006-configuration-surface.md)) |
 | DNS answering but the HTTP API is down | `Blocked` | the admin UI and the config path are both gone; a human must look |
 | daemon serving with `pwhash = ""` | `Blocked` | the config API is open to the network ([ADR-0007 §1.3](0007-admin-password-handling.md)). Should be unreachable by construction, but assert it |
 | snap store transient failure | **retry ~3× in-hook, then raise** | genuinely transient — but see §2.9, which constrains *when* raising is safe |
 | a bug in our own code | **let it raise** | it *is* an error; the traceback is the point |
 
 A `Blocked` or `Maintenance` status still wins over the unmanaged
-`local-domain`, `local-dns-records`, and `conditional-forwarding` messages.
+`local-domain`, `local-dns-records`, `conditional-forwarding`, and
+`dhcp-reservations` messages.
 
 **The bias is toward Blocked, and the reason is specific rather than stylistic:
 keeping the unit removable is a correctness requirement.**

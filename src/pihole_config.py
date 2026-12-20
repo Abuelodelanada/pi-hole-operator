@@ -22,6 +22,97 @@ def _valid_domain(value: str) -> bool:
     return 1 <= len(value) <= 253 and all(_DOMAIN_LABEL.fullmatch(label) for label in labels)
 
 
+_MAC_OCTET = re.compile(r"[0-9a-fA-F]{2}")
+"""One two-hex-digit MAC octet."""
+
+_DNSMASQ_LEASE_TIME = re.compile(r"[0-9]+[smhdw]?")
+"""A dnsmasq dhcp-host lease-time field: digits plus optional unit."""
+
+_IPV4_BROADCAST = ipaddress.IPv4Address("255.255.255.255")
+"""The limited IPv4 broadcast address."""
+
+
+def _parse_dhcp_mac(raw_mac: str, line: str) -> str:
+    """Validate a MAC address and return lowercase colon form."""
+    has_colon = ":" in raw_mac
+    has_hyphen = "-" in raw_mac
+    if has_colon and has_hyphen:
+        raise ValueError(
+            f"dhcp-reservations line {line!r}: MAC {raw_mac!r} must use one "
+            "separator style (colons or hyphens, not both)"
+        )
+    if not has_colon and not has_hyphen:
+        raise ValueError(
+            f"dhcp-reservations line {line!r}: MAC {raw_mac!r} must be six hex "
+            "octets separated by colons or hyphens"
+        )
+    separator = ":" if has_colon else "-"
+    octets = raw_mac.split(separator)
+    if len(octets) != 6 or not all(_MAC_OCTET.fullmatch(octet) for octet in octets):
+        raise ValueError(
+            f"dhcp-reservations line {line!r}: MAC {raw_mac!r} must be six hex "
+            "octets separated by colons or hyphens"
+        )
+    return ":".join(octet.lower() for octet in octets)
+
+
+def _parse_dhcp_ip(raw_ip: str, line: str) -> str:
+    """Validate an IPv4 address and return canonical text."""
+    try:
+        address = ipaddress.IPv4Address(raw_ip)
+    except ValueError:
+        raise ValueError(
+            f"dhcp-reservations line {line!r}: {raw_ip!r} is not a valid IPv4 address"
+        ) from None
+    if address.is_unspecified:
+        raise ValueError(
+            f"dhcp-reservations line {line!r}: address {raw_ip!r} must not be "
+            "an unspecified address"
+        )
+    if address.is_multicast:
+        raise ValueError(
+            f"dhcp-reservations line {line!r}: address {raw_ip!r} must not be a multicast address"
+        )
+    if address.is_loopback:
+        raise ValueError(
+            f"dhcp-reservations line {line!r}: address {raw_ip!r} must not be a loopback address"
+        )
+    if address == _IPV4_BROADCAST:
+        raise ValueError(
+            f"dhcp-reservations line {line!r}: address {raw_ip!r} must not be "
+            "the broadcast address"
+        )
+    return str(address)
+
+
+def _parse_dhcp_hostname(raw_hostname: str, line: str) -> str:
+    """Validate an optional single-label hostname and lowercase it."""
+    if not raw_hostname.isascii():
+        raise ValueError(
+            f"dhcp-reservations line {line!r}: hostname {raw_hostname!r} must be ASCII"
+        )
+    hostname = raw_hostname.lower()
+    if "." in hostname:
+        raise ValueError(
+            f"dhcp-reservations line {line!r}: hostname {raw_hostname!r} must be a "
+            "single name; omit the domain because the local domain is added for "
+            "DHCP clients"
+        )
+    if hostname in {"infinite", "ignore"} or _DNSMASQ_LEASE_TIME.fullmatch(hostname):
+        raise ValueError(
+            f"dhcp-reservations line {line!r}: hostname {raw_hostname!r} is "
+            "rejected: the third field of a reservation is a name, so a bare "
+            "number with an optional time unit, 'infinite' and 'ignore' are "
+            "not names here"
+        )
+    if not _valid_domain(hostname):
+        raise ValueError(
+            f"dhcp-reservations line {line!r}: hostname {raw_hostname!r} is not "
+            "a valid DHCP hostname"
+        )
+    return hostname
+
+
 def _parse_conditional_network(raw_cidr: str, line: str) -> str:
     """Validate a CIDR and return canonical text."""
     if "/" not in raw_cidr:
@@ -151,6 +242,7 @@ class IntentFields(TypedDict):
     local_domain: str | None
     local_dns_records: tuple[str, ...] | None
     conditional_forwarding: tuple[str, ...] | None
+    dhcp_reservations: tuple[str, ...] | None
 
 
 class PiholeConfig(pydantic.BaseModel):
@@ -264,6 +356,24 @@ class PiholeConfig(pydantic.BaseModel):
             "added by hand. Every entry also sends single-label names to its server; with "
             "several entries any of the configured servers may answer them. Changing it "
             "restarts the DNS resolver briefly."
+        ),
+    )
+    dhcp_reservations: tuple[str, ...] | None = pydantic.Field(
+        default=None,
+        description=(
+            "DHCP reservations, one per line as '<MAC>,<IP>[,<HOSTNAME>]'. MAC uses six "
+            "hex octets separated by colons or hyphens, using one separator style; MAC "
+            "letters are converted to lowercase and stored with colon separators. IP is "
+            "an IPv4 address; the unspecified, multicast, loopback and limited broadcast "
+            "addresses are rejected. Empty means the charm does not manage dhcp.hosts; "
+            "the literal [] removes every reservation. Setting this option replaces all "
+            "reservations on the unit, including ones added by hand. Reservations take "
+            "effect only when DHCP is enabled; with DHCP enabled, each address must be "
+            "inside the pool's subnet. HOSTNAME is a single name, not a bare number with "
+            "an optional time unit, 'infinite', or 'ignore'; hostname letters are "
+            "converted to lowercase. The local domain in dns.domain.name (whatever the "
+            "unit holds, 'lan' by default) is added to it. Each MAC, IP and HOSTNAME may "
+            "appear once. Changing it restarts the DNS resolver briefly."
         ),
     )
 
@@ -411,13 +521,62 @@ class PiholeConfig(pydantic.BaseModel):
             entries.append(f"true,{cidr},{server},{domain}")
         return tuple(entries)
 
+    @pydantic.field_validator("dhcp_reservations", mode="before")
+    @classmethod
+    def _parse_dhcp_reservations(cls, value: str | None) -> tuple[str, ...] | None:
+        """Parse reservations; empty unmanaged, [] empty."""
+        if value is None or not value.strip():
+            return None
+        if value.strip() == "[]":
+            return ()
+        lines = tuple(line.strip() for line in value.splitlines() if line.strip())
+        entries: list[str] = []
+        seen_macs: dict[str, str] = {}
+        seen_ips: dict[str, str] = {}
+        seen_hostnames: dict[str, str] = {}
+        for line in lines:
+            fields = [field.strip() for field in line.split(",")]
+            if len(fields) not in (2, 3):
+                raise ValueError(
+                    f"dhcp-reservations line {line!r} must be '<MAC>,<IP>[,<HOSTNAME>]'"
+                )
+            raw_mac, raw_ip = fields[0], fields[1]
+            raw_hostname = fields[2] if len(fields) == 3 else None
+            mac = _parse_dhcp_mac(raw_mac, line)
+            ip = _parse_dhcp_ip(raw_ip, line)
+            hostname = (
+                _parse_dhcp_hostname(raw_hostname, line) if raw_hostname is not None else None
+            )
+            if mac in seen_macs:
+                raise ValueError(
+                    f"dhcp-reservations lines {seen_macs[mac]!r} and {line!r} repeat MAC {mac}"
+                )
+            if ip in seen_ips:
+                raise ValueError(
+                    f"dhcp-reservations lines {seen_ips[ip]!r} and {line!r} repeat IP {ip}"
+                )
+            if hostname is not None and hostname in seen_hostnames:
+                raise ValueError(
+                    f"dhcp-reservations lines {seen_hostnames[hostname]!r} and "
+                    f"{line!r} repeat hostname {hostname}; dnsmasq gives a name to "
+                    "one client at a time, so one of the two clients would be "
+                    "left without a name"
+                )
+            seen_macs[mac] = line
+            seen_ips[ip] = line
+            if hostname is not None:
+                seen_hostnames[hostname] = line
+            entries.append(f"{mac},{ip},{hostname}" if hostname is not None else f"{mac},{ip}")
+        return tuple(entries)
+
     @pydantic.model_validator(mode="after")
     def _validate_dhcp_pool(self) -> PiholeConfig:
         """Validate the DHCP pool when enabled.
 
         Requires all four pool fields, valid IPv4, contiguous netmask,
-        ``start <= end``, same subnet, router inside it, and
-        ``dns-listening-mode=ALL``. See ADR-0006 §2.9.
+        ``start <= end``, same subnet, router inside it, reservations
+        inside it when set, and ``dns-listening-mode=ALL``. See
+        ADR-0006 §2.9.
         """
         if not self.dhcp_enabled:
             return self
@@ -499,6 +658,18 @@ class PiholeConfig(pydantic.BaseModel):
         if not pihole_state.in_pool_subnet(self.dhcp_router, pool):
             raise ValueError(f"dhcp-router ({self.dhcp_router}) is not inside the pool's subnet")
 
+        # dnsmasq skips a host entry outside every range's subnet,
+        # so the client would get a dynamic lease and no name
+        # (snap-constraints §7.2.11).
+        for entry in self.dhcp_reservations or ():
+            address = entry.split(",")[1]
+            if not pihole_state.in_pool_subnet(address, pool):
+                raise ValueError(
+                    f"dhcp-reservations line {entry!r}: address {address} is "
+                    f"outside the pool's subnet {start_net}; move the reservation "
+                    "into the pool's subnet"
+                )
+
         # DHCP clients get Pi-hole as their DNS server; LOCAL binds
         # localhost only, so every lease would point at a resolver
         # that refuses them.
@@ -538,6 +709,7 @@ class PiholeConfig(pydantic.BaseModel):
             "local_domain": self.local_domain,
             "local_dns_records": self.local_dns_records,
             "conditional_forwarding": self.conditional_forwarding,
+            "dhcp_reservations": self.dhcp_reservations,
         }
 
 

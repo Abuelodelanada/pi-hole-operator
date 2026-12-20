@@ -1,7 +1,7 @@
 # Implementation roadmap
 
 **Status:** Accepted — each stage's acceptance block records its own state
-**Last updated:** 2026-12-19
+**Last updated:** 2026-12-20
 **Audience:** `charm-engineer`
 
 Staged delivery plan for the charm specified in
@@ -736,6 +736,23 @@ touching `dns.domain.name` when they do not.
   note composes with the domain and records notes (ADR-0006 §2.14, ADR-0005
   §2.3). Changing the option restarts FTL in place; the client tolerates the
   transient outage (ADR-0004 §5.7).
+- `dhcp-reservations` string config option (default `""`), parsed and validated
+  in `src/pihole_config.py` (one `<MAC>,<IP>[,<HOSTNAME>]` per non-blank line;
+  empty unmanaged; `[]` managed empty; six-octet colon/hyphen MAC canonicalised
+  to lowercase colons; IPv4 with unspecified, multicast, loopback and limited
+  broadcast rejected; when DHCP is enabled, reservations outside the pool's
+  subnet rejected naming the remedy; optional ASCII lowercase single-label
+  hostname with dots and dnsmasq lease-time/control forms rejected and no
+  stored expansion; duplicate MAC, IP and lowercased hostname rejected naming
+  both lines; written order preserved) and `DHCP_HOSTS_KEY`/`dhcp_hosts` fact,
+  intent field, and drift entry in `src/pihole_state.py`;
+  `Pihole.dhcp_hosts()` reads `pihole.toml`. Applied as the whole `dhcp.hosts`
+  list through `SetFTLConfig` even while DHCP is disabled; reservations take
+  effect only when DHCP is enabled, and its unmanaged status note composes with
+  the domain, records, and forwarding notes (ADR-0006 §2.15, ADR-0005 §2.3).
+  The key rides the existing `_drifted_config` PATCH, preserving the
+  pool-before-active DHCP order; changing it restarts FTL in place
+  (snap-constraints §7.2.11).
 
 **Tests**
 
@@ -775,6 +792,20 @@ touching `dns.domain.name` when they do not.
   mechanism on one unit — a public name resolves while the general upstream is
   dead, reverse lookups answer, `[]` clears, and the change restarts FTL in
   place.
+- DHCP reservations: `tests/unit/test_pihole_config.py`,
+  `tests/unit/test_pihole_state.py`, `tests/unit/test_pihole.py`,
+  `tests/unit/test_charm.py`, and `tests/integration/test_dhcp_reservations.py`
+  cover parsing and validation (including dnsmasq lease-time/control hostname
+  forms, rejected IPv4 addresses, repeated hostnames in either case, and the
+  DHCP-enabled pool-subnet check), drift, fetch, status note composition,
+  workload read-back, and apply. The DHCP-client scenario — a device without a
+  DHCP hostname receiving the reserved name under the local domain — is not
+  automated: it needs a shared bridge with port 67 free and a real DHCP client.
+  The integration module keeps DHCP disabled and proves FTL accepts and stores
+  reservations, `[]` clears, changes restart FTL in place, invalid values block
+  preserving the previous list, an out-of-subnet reservation with DHCP enabled
+  blocks before anything is applied, unmanaged reservations stay untouched with
+  the note, and a converged reconcile applies nothing.
 
 **Acceptance**
 
@@ -857,6 +888,38 @@ touching `dns.domain.name` when they do not.
 - [x] `charm-reviewer` clean — closure audit found nothing blocking.
 - [x] `charm-reviewer` clean for the unmanaged local-domain status follow-up —
       closure audit found nothing blocking.
+- [x] `tests/unit/test_pihole_config.py`, `tests/unit/test_pihole_state.py`,
+      `tests/unit/test_pihole.py`, and `tests/unit/test_charm.py` prove the
+      dhcp-reservations validation matrix (including dnsmasq lease-time/control
+      hostname forms, unusable IPv4 addresses, and repeated hostnames in either
+      case), drift, fetch, status note composition, workload read-back, and
+      charm mapping/blocking (2026-12-20, working tree at `115f6f6` plus this
+      uncommitted shared-hostname-rejection change).
+- [x] Integration — `test_dhcp_reservations.py` green in the targeted
+      `-k dhcp_reservations` run on an LXD model on 2026-12-20 (working tree at
+      `115f6f6` plus this uncommitted shared-hostname-rejection change), with
+      DHCP disabled throughout, proving reservations are accepted and stored in
+      order, `[]` clears, changes restart FTL in place, invalid values block and
+      preserve the list, unmanaged entries remain with the note, and converged
+      reconcile applies nothing. The DHCP-client lease naming scenario is not
+      automated (BACKLOG).
+- [x] `tox -e fmt,lint,static,unit` green and `tox -e flaplint` shows no new
+      high-confidence findings on 2026-12-20 (working tree at `115f6f6` plus
+      this uncommitted shared-hostname-rejection change); unit coverage
+      remained complete.
+- [x] `charmcraft pack` succeeded on 2026-12-20 (working tree at `115f6f6` plus
+      this uncommitted shared-hostname-rejection change), and the packed
+      charm's `src/` files matched the working tree.
+- [x] Integration — the default `tox -e integration` suite was green in a
+      single run on the earlier 2026-12-20 tree before the shared-hostname
+      rejection change (working tree at `115f6f6` plus the earlier uncommitted
+      `dhcp-reservations` changes); no module stalled, so no retry was needed.
+      It is not a run on the final shared-hostname-rejection tree.
+- [x] `charm-reviewer` clean for dhcp-reservations — the final audit found
+      nothing blocking; its two remaining items, a stale key list and a wording,
+      were corrected afterwards. The last correction changed one character
+      string in the validator's error message; the unit suite was rerun green
+      and the integration module was not rerun.
 
 ---
 
