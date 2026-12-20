@@ -53,9 +53,9 @@ Every other option is listed by `juju config pi-hole`.
 
 ### Local DNS names
 
-Three options give the devices on your network stable names. Each one manages
-its setting only while it has a value: an empty option leaves what is on the
-unit untouched, and clearing it never restores a default.
+The options in this section give the devices on your network stable names. Each
+one manages its setting only while it has a value: an empty option leaves what is
+on the unit untouched, and clearing it never restores a default.
 
 **The local domain** (`local-domain`). Names of DHCP clients and of the records
 below end in this domain. It replaces Pi-hole's default `lan`:
@@ -89,7 +89,7 @@ juju config pi-hole conditional-forwarding=$'192.168.1.0/24,192.168.1.165,lan'
 The server can carry a port, as in `192.168.1.165#5353`. The literal `[]`
 removes every entry.
 
-Setting any of the three options replaces everything the unit holds for that
+Setting any of these options replaces everything the unit holds for that
 setting, including entries added by hand in the web interface. After you clear
 one and entries remain on the unit, the unit stays active and its status says
 so; `juju status` shows the message with the way to resolve it.

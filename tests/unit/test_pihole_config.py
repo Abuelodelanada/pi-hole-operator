@@ -1072,7 +1072,19 @@ def test_conditional_forwarding_rejects_scoped_server_address():
     assert "conditional-forwarding" in str(exc_info.value)
 
 
-@pytest.mark.parametrize("port", ["0", "70000", "abc", ""])
+@pytest.mark.parametrize("port", ["1", "65535"])
+def test_conditional_forwarding_accepts_port_boundaries(port: str):
+    # GIVEN the inclusive lower and upper valid ports
+    # WHEN the entry is parsed
+    config = PiholeConfig.model_validate(
+        {"conditional_forwarding": f"192.168.1.0/24,192.168.1.1#{port},lan"}
+    )
+
+    # THEN the port is preserved
+    assert config.conditional_forwarding == (f"true,192.168.1.0/24,192.168.1.1#{port},lan",)
+
+
+@pytest.mark.parametrize("port", ["0", "65536", "70000", "abc", ""])
 def test_conditional_forwarding_rejects_invalid_server_port(port: str):
     # GIVEN an invalid or missing port
     with pytest.raises(pydantic.ValidationError) as exc_info:

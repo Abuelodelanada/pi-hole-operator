@@ -842,10 +842,12 @@ touching `dns.domain.name` when they do not.
       clearing, invalid blocking, and converged no-op. The two-unit
       DHCP-client scenario remains deferred; this test covers the mechanism on
       one unit.
-- [x] Integration — the default `tox -e integration` suite green in a single
-      run on the current tree on 2026-12-19; no module stalled, so no retry was
-      needed.
-- [ ] `charm-reviewer` clean for conditional-forwarding.
+- [x] Integration — the default `tox -e integration` suite was green in a
+      single run on the final tree (`169e0ca` plus the closure follow-up edits)
+      on 2026-12-19; no module stalled, so no retry was needed.
+- [x] `charm-reviewer` clean for conditional-forwarding — the final audit found
+      nothing blocking; its one remaining item, a missing test comment, was
+      added afterwards without touching any code under test.
 - [x] `charm-reviewer` clean for the 2026-12-18 follow-up — the closure audit
       found nothing blocking; its last item, two corrections to ADR-0004 §5.7,
       was applied afterwards.

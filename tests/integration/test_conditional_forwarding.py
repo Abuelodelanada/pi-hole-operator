@@ -15,7 +15,6 @@ from tests.integration.conftest import (
     APP_NAME,
     APPLIED,
     DEPLOY_TIMEOUT,
-    DNS_TIMEOUT,
     NOOP,
     cli_password,
     ftl_pid,
@@ -24,6 +23,7 @@ from tests.integration.conftest import (
     set_rev_servers_out_of_band,
     settled,
     toml_value,
+    wait_for_answer,
     wait_for_no_dns,
 )
 
@@ -31,34 +31,6 @@ PUBLIC_UPSTREAM = "1.1.1.1"
 DEAD_UPSTREAM = "192.0.2.1"
 RESTART_REASON = "dnsmasq config changed"
 RESTART_TIMEOUT = 30
-
-
-def _answer_lines(output: str) -> str:
-    """Keep DNS answer lines, dropping dig diagnostics."""
-    return "\n".join(
-        line for line in output.splitlines() if line.strip() and not line.lstrip().startswith(";")
-    )
-
-
-def wait_for_answer(
-    deployed: jubilant.Juju,
-    qtype: str,
-    name: str,
-    timeout: int = DNS_TIMEOUT,
-) -> str:
-    """Wait until dig returns any answer."""
-    deadline = time.monotonic() + timeout
-    answer = ""
-    while time.monotonic() < deadline:
-        result = deployed.exec(
-            f"dig +time=2 +tries=1 +short @127.0.0.1 {qtype} {name} || true",
-            unit=f"{APP_NAME}/0",
-        )
-        answer = _answer_lines(result.stdout)
-        if answer:
-            return answer
-        time.sleep(1)
-    raise AssertionError(f"expected an answer for {qtype} {name}")
 
 
 @pytest.fixture(autouse=True)
@@ -115,18 +87,7 @@ def test_conditional_forwarding_reverse_lookup_for_range(deployed: jubilant.Juju
     deployed.wait(settled, error=jubilant.any_blocked, timeout=DEPLOY_TIMEOUT)
 
     # THEN reverse lookups for the range return some name
-    deadline = time.monotonic() + DNS_TIMEOUT
-    answer = ""
-    while time.monotonic() < deadline:
-        result = deployed.exec(
-            "dig +time=2 +tries=1 +short @127.0.0.1 -x 1.1.1.1 || true",
-            unit=f"{APP_NAME}/0",
-        )
-        answer = _answer_lines(result.stdout)
-        if answer:
-            break
-        time.sleep(1)
-    assert answer, "reverse lookup returned no name"
+    assert wait_for_answer(deployed, "PTR", "1.1.1.1.in-addr.arpa")
 
 
 def test_changing_conditional_forwarding_restarts_ftl_in_place(

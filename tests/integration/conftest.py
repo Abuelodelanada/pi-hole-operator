@@ -201,6 +201,27 @@ def _dig_answer_lines(output: str) -> list[str]:
     ]
 
 
+def wait_for_answer(
+    deployed: jubilant.Juju,
+    qtype: str,
+    name: str,
+    timeout: int = DNS_TIMEOUT,
+) -> str:
+    """Wait until dig returns an answer."""
+    deadline = time.monotonic() + timeout
+    answer = ""
+    while time.monotonic() < deadline:
+        result = deployed.exec(
+            f"dig +time=2 +tries=1 +short @127.0.0.1 {qtype} {name} || true",
+            unit=f"{APP_NAME}/0",
+        )
+        answer = "\n".join(_dig_answer_lines(result.stdout))
+        if answer:
+            return answer
+        time.sleep(1)
+    raise AssertionError(f"expected an answer for {qtype} {name}")
+
+
 def wait_for_no_dns(
     deployed: jubilant.Juju,
     qtype: str,
