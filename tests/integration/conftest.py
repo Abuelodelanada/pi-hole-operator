@@ -164,6 +164,11 @@ def set_dhcp_hosts_out_of_band(juju: jubilant.Juju, entries: list[str]) -> None:
     _patch_ftl_config_out_of_band(juju, {"dhcp": {"hosts": entries}})
 
 
+def set_cname_records_out_of_band(juju: jubilant.Juju, entries: list[str]) -> None:
+    """Set dns.cnameRecords through the FTL API, not charm config."""
+    _patch_ftl_config_out_of_band(juju, {"dns": {"cnameRecords": entries}})
+
+
 def wait_for_dns(
     deployed: jubilant.Juju,
     qtype: str,

@@ -252,6 +252,31 @@ config:
         is set and is invalid otherwise. Hostname letters are converted
         to lowercase. Clearing the option does not change the records on
         the unit.
+    local-cnames:
+      type: string
+      default: ""
+      description: |
+        Local DNS CNAME records, one per line as
+        '<ALIAS>,<TARGET>[,<TTL>]'. ALIAS and TARGET are DNS names;
+        letters are converted to lowercase and one trailing dot is
+        stripped. TTL, when present, is a whole number from 1 to
+        2147483647. Empty means the charm does not manage
+        dns.cnameRecords; the literal [] removes every alias. Setting
+        this option replaces all aliases on the unit, including ones
+        added by hand. The target must be a name the unit holds locally
+        and not one learned from upstream: a record in local-dns-records,
+        a DHCP client, or another alias. Each alias may appear once and
+        alias loops are rejected. An alias is rejected when it equals the
+        full name of a record in local-dns-records, or the hostname of a
+        reservation in dhcp-reservations, compared both as the bare name
+        and under the domain in effect, because it would hide that name;
+        a short hostname is compared under local-domain when set or
+        under lan when not. A unit whose domain was set out of band to
+        another domain is compared under the wrong domain, so the check
+        may miss or reject too much; name the unit's real domain in
+        local-domain for an exact check. Names of DHCP clients not
+        managed by the charm are not checked. Changing it restarts the
+        DNS resolver briefly.
     conditional-forwarding:
       type: string
       default: ""

@@ -77,6 +77,26 @@ without a dot is rejected when `local-domain` is empty. One name can have
 several addresses, which is how a machine gets both its IPv4 and its IPv6
 record. The literal `[]` removes every record.
 
+**Local CNAMEs** (`local-cnames`). Aliases for names the unit holds locally and
+not names learned from upstream: a record in `local-dns-records`, a DHCP client,
+or another alias. dnsmasq answers a configured alias itself and looks the target
+up only in its own cache, so it never forwards the target query. One
+`<ALIAS>,<TARGET>[,<TTL>]` entry per line. An alias is rejected when it equals
+the full name of a record in `local-dns-records`, or the hostname of a
+reservation in `dhcp-reservations`, compared both as the bare name and under
+the domain in effect, because it would hide that name; a short hostname is
+compared under `local-domain` when set or under `lan` when not. A unit whose
+domain was set out of band to another domain is compared under the wrong
+domain, so the check may miss or reject too much; name the unit's real domain
+in `local-domain` for an exact check. Names of DHCP clients the charm does not
+manage are not checked.
+
+```sh
+juju config pi-hole local-cnames=$'grafana.lan,traefik.lan\nprometheus.lan,traefik.lan,300'
+```
+
+The literal `[]` removes every alias.
+
 **Conditional forwarding** (`conditional-forwarding`). Sends the queries of a
 network range, or of a domain, to another DNS server, one
 `<CIDR>,<SERVER>,<DOMAIN>` entry per line. This is how a second Pi-hole resolves

@@ -22,6 +22,7 @@ from charmlibs import snap, systemd
 import resolved
 from ftl_api import APIConfigError, APITimeoutError, APIUnavailableError, FTLApi
 from pihole_state import (
+    CNAME_RECORDS_KEY,
     DHCP_HOSTS_KEY,
     DNS_HOSTS_KEY,
     GRAVITY_TIMER_DROP_IN,
@@ -228,6 +229,11 @@ def rev_servers(value: object) -> tuple[str, ...] | None:
 
 def dhcp_hosts(value: object) -> tuple[str, ...] | None:
     """Read `dhcp.hosts` as a tuple, or None when malformed."""
+    return _string_tuple(value)
+
+
+def cname_records(value: object) -> tuple[str, ...] | None:
+    """Read `dns.cnameRecords` as a tuple, or None when malformed."""
     return _string_tuple(value)
 
 
@@ -638,6 +644,10 @@ class Pihole:
     def dhcp_hosts(self) -> tuple[str, ...] | None:
         """Return ``dhcp.hosts`` as a tuple, or None."""
         return dhcp_hosts(config_value(self._read_toml(), DHCP_HOSTS_KEY))
+
+    def cname_records(self) -> tuple[str, ...] | None:
+        """Return ``dns.cnameRecords`` as a tuple, or None."""
+        return cname_records(config_value(self._read_toml(), CNAME_RECORDS_KEY))
 
     def tls_charm_pem_digest(self) -> str | None:
         """Return the SHA-256 hex digest of the charm-owned PEM file.

@@ -832,8 +832,12 @@ for an equal hostname (lines 1101–1113) and calls `kill_name(lease_tmp)` on th
 other lease (line 1136). `kill_name` blanks that lease's `hostname` and `fqdn`
 (lines 1010–1030). A lease name therefore belongs to one client at a time and
 moves to whichever client most recently requested or renewed its lease when
-configured names collide. This is read from the source, not observed at
-runtime.
+configured names collide. `lease_update_dns` (`src/dnsmasq/lease.c` lines
+564–619) adds each lease's `fqdn` to the cache (lines 598–601) and, when
+`OPT_DHCP_FQDN` is unset, also adds its bare `hostname` (lines 603–606); FTL
+v6.7 writes no `dhcp-fqdn` line in `src/config/dnsmasq_config.c`, so a
+reservation's bare hostname is also a DNS name dnsmasq answers. This is read
+from the source, not observed at runtime.
 
 **Live-verified 2026-12-20 on a deployed unit (revision 1495):** with
 `dhcp.active = false`, a `PATCH /api/config` carrying the reservation list
@@ -842,6 +846,84 @@ FTL in place for `dnsmasq config changed` (`cli_pw` rotated, MainPID
 unchanged); `[]` cleared the list; and an out-of-band value stayed in place
 while the charm reported the `Active` note. FTL therefore does not refuse
 `dhcp.hosts` while DHCP is disabled.
+
+### 7.2.12 `dns.cnameRecords` is a restart-flagged JSON list of CNAME records
+
+**Source-verified 2026-12-20 against FTL tag v6.7:** `dns.cnameRecords` is a
+`CONF_JSON_STRING_ARRAY` defaulting to an empty array, validated by
+`validate_dns_cnames`, and flagged `FLAG_RESTART_FTL`
+(`src/config/config.c` lines 575–581). Changing it restarts FTL in place with
+reason `dnsmasq config changed` through the API path that runs
+`write_dnsmasq_config(..., true, ...)` before replying
+(`src/api/config.c` lines 809–811, 835–842). FTL's validator checks only that
+the value is an array of strings, splits each entry on commas, rejects empty
+elements and fewer than two elements, and rejects newline characters
+(`src/config/validator.c` lines 148–212); it does not validate names. FTL
+stores the strings verbatim (`src/config/toml_writer.c` lines 113–119
+sanitises only `dns.hosts`) and emits each entry verbatim as `cname=<entry>`
+under the `User-defined custom CNAMEs` block (`src/config/dnsmasq_config.c`
+lines 773–783).
+
+dnsmasq parses `--cname` in `src/dnsmasq/option.c` case `LOPT_CNAME` (lines
+4974–5024): the last field is a TTL only when there are at least three fields
+and `atoi_check` accepts it as a whole number (numeric digits only, lines
+748–770); in a two-field entry such as `web,300`, `300` is the target. The
+target is the last field after any TTL is removed, and every earlier field is
+an alias. Each name is canonicalised and checked, and a repeated alias is
+refused with `duplicate CNAME` (lines 5006–5012); that check compares only
+`daemon->cnames`, so a `dns.hosts` record whose name equals an alias does not
+stop dnsmasq from starting. `dns.hosts` is written to `custom.list` under
+`hostsdir` (`src/config/dnsmasq_config.c` line 343 and lines 1137–1205) and
+inserted by `add_hosts_entry` (`src/dnsmasq/cache.c` lines 1339–1403), while
+`cache_reload` adds configured CNAMEs first (`lines 1613–1626`) and
+`cache_hash` keeps multiple entries for one name (`lines 329–359`). A
+`dns.hosts` record is served only under the name as written: `read_hostsfile`
+in `src/dnsmasq/cache.c` adds a domain-qualified version only when
+`OPT_EXPAND` is set, a domain suffix exists and the name has no dot (lines
+1509–1542); FTL writes `expand-hosts` only when `dns.expandHosts` is true
+(`src/config/dnsmasq_config.c` lines 423–429), whose default is false
+(`src/config/config.c` lines 513–518), and the charm never sets it. This
+parser runs in the syntax test FTL performs before replying to a PATCH
+(`src/api/config.c` line 838), so an invalid entry returns an error from FTL
+rather than being applied. When a TTL is given it is stored on the CNAME and
+copied to the cache record as `ttd` (`src/dnsmasq/cache.c` lines 1613–1620);
+dnsmasq fills its default `local_ttl` only when the per-entry TTL is `-1`
+(`src/dnsmasq/option.c` lines 6163–6169), so a given TTL overrides the value
+otherwise used for local names. FTL writes no `local-ttl` line in
+`src/config/dnsmasq_config.c`; dnsmasq zero-initialises `daemon`
+(`src/dnsmasq/option.c` lines 5964–5965) and sets `local_ttl` only when
+`--local-ttl` is parsed (line 3551), so a CNAME without a TTL is served with
+TTL zero. The [dnsmasq manual](https://thekelleys.org.uk/dnsmasq/docs/dnsmasq-man.html)'s
+`--cname` entry defines `<TTL>` as a positive integer and says that when given
+it overrides the default, which is zero or `--local-ttl`. dnsmasq also detects
+CNAME loops at startup and aborts with
+`CNAME loop involving ...` (`src/dnsmasq/option.c` lines 6179–6195).
+
+The charm's accepted set is a strict subset of dnsmasq: one alias per entry
+with an optional TTL, validated DNS names, no repeated alias, no alias loop,
+and no alias equal to a managed `local-dns-records` or `dhcp-reservations`
+hostname. dnsmasq accepts multiple aliases in one entry (every field before the
+target and TTL), does not validate that the target exists, and does not reject
+an alias equal to a hosts record; the charm rejects the shadowing alias because
+dnsmasq answers the alias instead of the managed address record. In
+`answer_request` (`src/dnsmasq/rfc1035.c` lines 1719–1772), a configured CNAME
+(`F_CONFIG`) sets the query answered (`lines 1753–1754`), adds the CNAME
+record, and replaces the query name with its target (`line 1771`); the target
+address is then looked up in the cache (`lines 2044–2148`) or local synthetic
+names (`lines 2150–2157`), so dnsmasq answers the alias itself and never
+forwards the target query. dnsmasq also accepts a TTL of 0 (`atoi_check` in
+`src/dnsmasq/option.c` lines 764–770 accepts digits including zero, and
+`LOPT_CNAME` accepts it at lines 4989–4990 and stores it at line 5018), names
+containing `_` (`check_name` in `src/dnsmasq/util.c` lines 139–212 accepts
+printable characters), and names starting with `*`. `cache.c` line 1615 tests
+`a->alias[1] != '*'` before adding a configured CNAME to the cache: that checks
+the second character, not whether the alias starts with `*`, so an alias such
+as `*.example.com` is still added to the cache under its literal name. Only the
+authoritative-zone reply path tests the first character
+(`a->alias[0] == '*'`, `src/dnsmasq/auth.c` lines 536–555), not
+`answer_request` for the local resolver. The charm does not check that the
+target exists, because it may be a DHCP client name; a warning channel for a
+missing target does not exist.
 
 ### 7.3 `snap-check` exit codes
 
