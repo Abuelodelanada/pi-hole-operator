@@ -753,6 +753,22 @@ touching `dns.domain.name` when they do not.
   The key rides the existing `_drifted_config` PATCH, preserving the
   pool-before-active DHCP order; changing it restarts FTL in place
   (snap-constraints §7.2.11).
+- `local-cnames` string config option (default `""`), parsed and validated in
+  `src/pihole_config.py` (one `<ALIAS>,<TARGET>[,<TTL>]` per non-blank line;
+  empty unmanaged; `[]` managed empty; non-ASCII names rejected, lowercased,
+  one trailing dot stripped, same label rule as `local-domain`; optional ASCII
+  digit TTL from 1 to 2147483647 normalised without leading zeros; repeated
+  alias and alias-loop chains rejected naming lines; an alias equal to a full
+  `local-dns-records` hostname rejected, and an alias equal to a
+  `dhcp-reservations` hostname compared bare and under `local-domain` when
+  set or `lan` when not, both after lowercasing, with unmanaged DHCP client
+  names not checked; written order preserved)
+  and `CNAME_RECORDS_KEY`/`cname_records` fact, intent field, and drift entry
+  in `src/pihole_state.py`; `Pihole.cname_records()` reads `pihole.toml`.
+  Applied through `SetFTLConfig`; its unmanaged status note composes with the
+  domain, records, forwarding, and reservations notes (ADR-0006 §2.16,
+  ADR-0005 §2.3). Changing it restarts FTL in place (snap-constraints
+  §7.2.12).
 
 **Tests**
 
@@ -806,6 +822,12 @@ touching `dns.domain.name` when they do not.
   preserving the previous list, an out-of-subnet reservation with DHCP enabled
   blocks before anything is applied, unmanaged reservations stay untouched with
   the note, and a converged reconcile applies nothing.
+- Local CNAMEs: `tests/unit/test_pihole_config.py`,
+  `tests/unit/test_pihole_state.py`, `tests/unit/test_pihole.py`,
+  `tests/unit/test_charm.py`, and `tests/integration/test_local_cnames.py`
+  cover parsing and validation including TTL, duplicates, loops, and shadowing
+  managed record or reservation names, drift, fetch, status note composition,
+  workload read-back, and DNS-level resolution including the served CNAME TTL.
 
 **Acceptance**
 
@@ -920,6 +942,119 @@ touching `dns.domain.name` when they do not.
       were corrected afterwards. The last correction changed one character
       string in the validator's error message; the unit suite was rerun green
       and the integration module was not rerun.
+- [x] `tests/unit/test_pihole_config.py`, `tests/unit/test_pihole_state.py`,
+      `tests/unit/test_pihole.py`, and `tests/unit/test_charm.py` prove the
+      local-cnames validation matrix, drift, fetch, status note composition,
+      workload read-back, and charm mapping/blocking (2026-12-20, working tree
+      at `68b265d` plus this uncommitted local-cnames change).
+- [x] Integration — `test_local_cnames.py` green on an LXD model on 2026-12-20
+      (working tree at `68b265d` plus this uncommitted local-cnames change),
+      proving CNAME aliases resolve to IPv4 and IPv6 targets, the TTL is read
+      back, changes restart FTL in place and DNS answers afterwards, the default
+      leaves the key untouched with the note, `[]` clears, invalid values block
+      preserving aliases, and a converged reconcile applies nothing.
+- [x] `tox -e fmt,lint,static,unit` green and `tox -e flaplint` shows no new
+      high-confidence findings on 2026-12-20 (working tree at `68b265d` plus
+      this uncommitted local-cnames change); unit coverage remained complete.
+- [x] `charmcraft pack` succeeded on 2026-12-20 (working tree at `68b265d` plus
+      this uncommitted local-cnames change), and the packed charm's `src/`
+      files matched the working tree.
+- [x] Integration — the targeted run for `local_cnames` is green on an LXD
+      model on 2026-12-20 (working tree at `68b265d` plus this uncommitted
+      local-cnames change).
+- [x] Integration — the default `tox -e integration` suite is green in a single
+      run on 2026-12-20 (working tree at `68b265d` plus this uncommitted
+      local-cnames change); no module stalled, so no retry was needed.
+- [x] Local-cnames shadow-rule follow-up: `tests/unit/test_pihole_config.py`
+      proves full-name and short expanded record matches, reservation hostname
+      matches, different-case matching, non-matching names accepted, unmanaged
+      DHCP client names not checked, and unset `local-domain` single-label
+      comparison; the self-loop test pins the loop-chain wording. `tox -e
+      fmt,lint,static,unit` is green and `tox -e flaplint` is clean on
+      2026-12-20 (working tree at `68b265d` plus this uncommitted local-cnames
+      follow-up), with coverage complete.
+- [x] `charmcraft pack` succeeded on 2026-12-20 on the follow-up tree
+      (working tree at `68b265d` plus this uncommitted local-cnames follow-up),
+      and the packed charm's `src/` and `config.yaml` matched the working tree
+      and `charmcraft.yaml`.
+- [x] Integration — the targeted run for `local_cnames`, `local_dns_records`,
+      and `dhcp_reservations` is green on the second attempt on an LXD model on
+      2026-12-20 (working tree at `68b265d` plus this uncommitted local-cnames
+      follow-up), including the served CNAME TTL check. The first attempt
+      failed `test_default_local_cnames_leaves_key_untouched_and_reports_note`
+      when `dig` timed out during the out-of-band FTL restart and the helper
+      raised instead of retrying; the helper was fixed and the run repeated.
+- [x] Integration — the default `tox -e integration` suite is green in a
+      single run on the earlier follow-up tree on 2026-12-20 (working tree at
+      `68b265d` plus the earlier uncommitted local-cnames follow-up changes,
+      before the assumed-default and bare-hostname changes; it is not a run on
+      the assumed-default or bare-hostname trees), with the DHCP-marked test
+      deselected as usual; no module stalled, so no retry was needed.
+- [x] Local-cnames assumed-default follow-up: `tests/unit/test_pihole_config.py`
+      proves a short reservation hostname is compared under FTL's default `lan`
+      when `local-domain` is unset (including different case and the assumed
+      domain in the error), accepts a different first label or another domain,
+      and uses the configured `local-domain` when set; this supersedes the
+      earlier unset-domain single-label comparison. `tox -e fmt,lint,static,unit`
+      is green and `tox -e flaplint` is clean on 2026-12-20 (working tree at
+      `68b265d` plus this uncommitted local-cnames assumed-default follow-up),
+      with coverage complete.
+- [x] `charmcraft pack` succeeded on 2026-12-20 on the assumed-default tree
+      (working tree at `68b265d` plus this uncommitted local-cnames
+      assumed-default follow-up), and the packed charm's `src/` and
+      `config.yaml` matched the working tree and `charmcraft.yaml`.
+- [x] Integration — the targeted run for `local_cnames` is green on an LXD
+      model on 2026-12-20 (working tree at `68b265d` plus this uncommitted
+      local-cnames assumed-default follow-up); no module stalled and no retry
+      was needed.
+- [x] Local-cnames bare-hostname follow-up: `tests/unit/test_pihole_config.py`
+      proves a bare alias equal to a reservation hostname is rejected with and
+      without `local-domain` and in another letter case, and differing bare
+      aliases are accepted; its assertion that a bare alias over a short record
+      hostname is rejected was superseded by the later correction, which accepts
+      bare aliases over full and short records. `tox -e
+      fmt,lint,static,unit` is green and `tox -e flaplint` is clean on
+      2026-12-20 (working tree at `68b265d` plus this uncommitted local-cnames
+      bare-hostname follow-up), with coverage complete.
+- [x] `charmcraft pack` succeeded on 2026-12-20 on the bare-hostname tree
+      (working tree at `68b265d` plus this uncommitted local-cnames
+      bare-hostname follow-up), and the packed charm's `src/` and `config.yaml`
+      matched the working tree and `charmcraft.yaml`.
+- [x] Integration — the targeted run for `local_cnames` is green on an LXD
+      model on 2026-12-20 (working tree at `68b265d` plus this uncommitted
+      local-cnames bare-hostname follow-up); no module stalled and no retry was
+      needed.
+- [x] Local-cnames final shadow-review correction: the shadow rule compares
+      records under their full stored name and reservations under both bare
+      and domain-qualified names; tests pin full-record rejection, bare-alias
+      acceptance over full and short records, and the reservation cases.
+      `tox -e fmt,lint,static,unit` is green and `tox -e flaplint` is clean on
+      2026-12-20 (working tree at `68b265d` plus this uncommitted local-cnames
+      follow-up), with coverage complete. `charmcraft pack` succeeded and the
+      packed charm's `src/` and `config.yaml` matched the working tree and
+      `charmcraft.yaml`. No integration run was made for this change.
+- [x] Local-cnames raw-line and docs correction: shadow errors quote the raw
+      input line, option descriptions and README state the narrowed rule, and
+      snap-constraints cites the written-name record behaviour and TTL
+      definition. `tox -e fmt,lint,static,unit` is green, coverage complete,
+      and `tox -e flaplint` is clean on 2026-12-20 (working tree at `68b265d`
+      plus this uncommitted local-cnames follow-up). `charmcraft pack`
+      succeeded and the packed charm's `src/` and `config.yaml` matched the
+      working tree and `charmcraft.yaml`; no integration run was made.
+- [x] Local-cnames final citation/typing correction: wildcard citation and ADR
+      wording corrected, raw-line mappings typed as `Mapping`, and the shadow
+      validation explicitly named. `tox -e fmt,lint,static,unit` is green,
+      coverage complete, and `tox -e flaplint` is clean on 2026-12-20 (working
+      tree at `68b265d` plus this uncommitted local-cnames follow-up).
+      `charmcraft pack` succeeded with matching `src/` and `config.yaml`; no
+      integration run was made.
+- [x] `charm-reviewer` clean for local-cnames and each of its follow-ups —
+      the option, the shadow rule, the assumed-default domain, the bare
+      hostname, the shadow-review correction and the raw-line and docs
+      correction were each audited on 2026-12-20, with every finding closed.
+- [x] `charm-reviewer` clean for the final citation and typing correction —
+      the auditor found it non-blocking; the architect verified the gates and
+      the three edits after it was applied.
 
 ---
 

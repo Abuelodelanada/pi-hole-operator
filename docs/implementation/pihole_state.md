@@ -67,7 +67,8 @@ its refresh is held".
 cannot reach a log line through a `repr()`) plus the config values — the Stage 2
 set, `ntp_server_enabled`, `gravity_schedule`, the Stage 7 DHCP pair
 (`dhcp_enabled`, `dhcp_pool`), and the Stage 9 `local_domain`,
-`local_dns_records`, `conditional_forwarding`, and `dhcp_reservations`.
+`local_dns_records`, `conditional_forwarding`, `dhcp_reservations`, and
+`local_cnames`.
 `None` in an optional field means *not managed*: the charm never writes that
 key, and drift on it is not computed.
 
@@ -148,6 +149,8 @@ either read impossible rather than merely discouraged.
 | `dns_hosts` returns `None` (the file cannot answer) | Plain `Active`, no note | Unknown is not evidence of records being present; `test_unmanaged_unknown_local_dns_records_is_plain_active` pins it. |
 | `rev_servers` returns `None` (the file cannot answer) | Plain `Active`, no note | Unknown is not evidence of entries being present; `test_unmanaged_unknown_conditional_forwarding_is_plain_active` pins it. |
 | `dhcp_hosts` returns `None` (the file cannot answer) | Plain `Active`, no note | Unknown is not evidence of reservations being present; `test_unmanaged_unknown_dhcp_reservations_is_plain_active` pins it. |
+| `cname_records` returns `None` (the file cannot answer) | Plain `Active`, no note | Unknown is not evidence of aliases being present; `test_unmanaged_unknown_local_cnames_is_plain_active` pins it. |
+| Local CNAME drift | `dns.cnameRecords` joins the existing initial `SetFTLConfig`; a change restarts FTL in place | Changing the list carries `FLAG_RESTART_FTL`; no separate outcome is needed (ADR-0006 §2.16). |
 | Reservation drift with DHCP enabled or disabled | `dhcp.hosts` joins the existing initial `SetFTLConfig`; the DHCP pool PATCH still precedes `dhcp.active` | The key lives in `_drifted_config`, not `_dhcp_steps`, so the first-enable order is unchanged; reservations are stored even while DHCP is disabled (ADR-0006 §2.15). |
 | DHCP enabled but no machine address in the pool's subnet | `_dhcp_steps` returns empty; `Blocked` with the reason named | FTL would log `no address range available` and clients fall back to link-local (snap-constraints §4.4). The gate is a configuration error, not a crash loop — and everything else still converges. |
 | DHCP enabled but 67/udp is held by another process | `_dhcp_steps` returns empty; `Blocked` naming the port and the remedy | FTL crash-loops via `restart-condition: on-failure` when it cannot bind 67 (snap-constraints §4.4). The exemption is evidence-based — FTL up, DHCP active, *and* the port taken — so the inverse state (FTL up, 67 free) also Blocks, naming the unbound daemon (ADR-0006 §2.9). |

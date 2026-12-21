@@ -152,6 +152,9 @@ REV_SERVERS_KEY = "dns.revServers"
 DHCP_HOSTS_KEY = "dhcp.hosts"
 """The FTL config key that holds static DHCP host reservations."""
 
+CNAME_RECORDS_KEY = "dns.cnameRecords"
+"""The FTL config key that holds local CNAME records."""
+
 # -- Exporter constants. See ADR-0008 §2.2. ---------------------------
 
 EXPORTER_SNAP_NAME = "pihole-exporter"
@@ -423,6 +426,7 @@ class SnapPresent:
     dns_hosts: tuple[str, ...] | None
     rev_servers: tuple[str, ...] | None
     dhcp_hosts: tuple[str, ...] | None
+    cname_records: tuple[str, ...] | None
     exporter: ExporterState = ExporterAbsent()
 
 
@@ -450,6 +454,7 @@ class PiholeIntent:
     local_dns_records: tuple[str, ...] | None = None
     conditional_forwarding: tuple[str, ...] | None = None
     dhcp_reservations: tuple[str, ...] | None = None
+    local_cnames: tuple[str, ...] | None = None
     tls: TLSIntent = TLSOff()
     exporter_needed: bool = False
 
@@ -876,6 +881,13 @@ class PiholeFacts(Protocol):
         """
         ...
 
+    def cname_records(self) -> tuple[str, ...] | None:
+        """``dns.cnameRecords`` as pihole.toml holds it.
+
+        None when the file cannot answer.
+        """
+        ...
+
     def machine_ipv4_addresses(self) -> frozenset[str] | None:
         """The IPv4 addresses on this machine's non-loopback interfaces.
 
@@ -1047,6 +1059,7 @@ def _fetch(
         dns_hosts=pihole.dns_hosts(),
         rev_servers=pihole.rev_servers(),
         dhcp_hosts=pihole.dhcp_hosts(),
+        cname_records=pihole.cname_records(),
         exporter=ExporterAbsent()
         if exporter_revision is None
         else ExporterPresent(
@@ -1307,6 +1320,8 @@ def _drifted_config(
         drifted.append((REV_SERVERS_KEY, intent.conditional_forwarding))
     if intent.dhcp_reservations is not None and state.dhcp_hosts != intent.dhcp_reservations:
         drifted.append((DHCP_HOSTS_KEY, intent.dhcp_reservations))
+    if intent.local_cnames is not None and state.cname_records != intent.local_cnames:
+        drifted.append((CNAME_RECORDS_KEY, intent.local_cnames))
     return tuple(drifted)
 
 
@@ -1626,8 +1641,28 @@ def unmanaged_dhcp_reservations_message(
     )
 
 
+def unmanaged_local_cnames_message(
+    state: SnapPresent,
+    intent: PiholeIntent,
+) -> str | None:
+    """Name local CNAME records the charm is not managing.
+
+    None when the intent manages the key, or the unit holds no alias
+    or cannot answer. See ADR-0005 §2.3.
+    """
+    if intent.local_cnames is not None:
+        return None
+    if not state.cname_records:
+        return None
+    return (
+        "local CNAME records are set on the unit but not managed "
+        "(local-cnames is empty); setting local-cnames replaces them all, "
+        "so include any you want to keep, or set local-cnames=[] to remove them"
+    )
+
+
 def unmanaged_status_notes(state: SnapPresent, intent: PiholeIntent) -> str | None:
-    """Compose domain, records, forwarding and reservation notes."""
+    """Compose all unmanaged status notes."""
     notes = [
         note
         for note in (
@@ -1635,6 +1670,7 @@ def unmanaged_status_notes(state: SnapPresent, intent: PiholeIntent) -> str | No
             unmanaged_local_dns_records_message(state, intent),
             unmanaged_conditional_forwarding_message(state, intent),
             unmanaged_dhcp_reservations_message(state, intent),
+            unmanaged_local_cnames_message(state, intent),
         )
         if note is not None
     ]

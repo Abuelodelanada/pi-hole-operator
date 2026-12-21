@@ -97,10 +97,10 @@ Ordered by estimated value — user impact against implementation risk.
    needs its own handler. (ADR-0007)
 9. **`app_pwhash`** for non-2FA-aware API clients. No demand yet. (ADR-0007)
 10. **Local DNS naming options** — remaining follow-up configuration for the
-    local DNS domain: local CNAMEs and an extra-dnsmasq-lines escape hatch.
-    DHCP hostname reservations landed separately as `dhcp-reservations`
-    (ADR-0006 §2.15). Deferred rather than added alongside `local-domain`,
-    which is the input both still need. **Trigger:**
+    local DNS domain: an extra-dnsmasq-lines escape hatch. DHCP hostname
+    reservations and local CNAMEs landed separately as `dhcp-reservations`
+    and `local-cnames` (ADR-0006 §2.15, §2.16). Deferred rather than added
+    alongside `local-domain`, which is the input it still needs. **Trigger:**
     [Abuelodelanada/pi-hole-operator#20](https://github.com/Abuelodelanada/pi-hole-operator/issues/20)
     (`local-domain`) has landed. (ADR-0006 §2.12)
 

@@ -1653,3 +1653,587 @@ def test_dhcp_reservations_rejects_repeated_hostname_after_lowercasing():
     assert first in message
     assert second in message
     assert "repeat hostname nas" in message
+
+
+# -- Stage 9: local-cnames validation. --------------------------------
+
+
+def test_local_cnames_default_empty_is_none():
+    # GIVEN the default local-cnames (empty)
+    config = PiholeConfig()
+
+    # WHEN intent_fields is called
+    fields = dict(config.intent_fields())
+
+    # THEN the charm manages no CNAME records
+    assert config.local_cnames is None
+    assert fields["local_cnames"] is None
+
+
+def test_local_cnames_none_is_none():
+    # GIVEN None as local-cnames (Juju may send None)
+    config = PiholeConfig.model_validate({"local_cnames": None})
+
+    # THEN it normalises to unmanaged
+    assert config.local_cnames is None
+
+
+def test_local_cnames_model_validate_of_instance_is_unmanaged():
+    # GIVEN an existing config instance
+    config = PiholeConfig.model_validate(PiholeConfig())
+
+    # THEN raw capture handles non-dict input and leaves aliases unset
+    assert config.local_cnames is None
+
+
+def test_local_cnames_blank_lines_only_is_none():
+    # GIVEN a value with no non-blank lines
+    config = PiholeConfig.model_validate({"local_cnames": "\n  \n"})
+
+    # THEN it is unmanaged
+    assert config.local_cnames is None
+
+
+def test_local_cnames_empty_list_literal_is_managed_empty():
+    # GIVEN the literal [] with surrounding whitespace
+    config = PiholeConfig.model_validate({"local_cnames": "  []  "})
+
+    # WHEN intent_fields is called
+    fields = dict(config.intent_fields())
+
+    # THEN the charm manages an empty list
+    assert config.local_cnames == ()
+    assert fields["local_cnames"] == ()
+
+
+def test_local_cnames_normalises_names_and_keeps_short_names():
+    # GIVEN uppercase names, trailing dots, a short alias and a target
+    config = PiholeConfig.model_validate(
+        {"local_cnames": ("Web.Home.ARPA., Target.HOME.ARPA.\ngrafana,traefik")}
+    )
+
+    # WHEN intent_fields is called
+    fields = dict(config.intent_fields())
+
+    # THEN names are lowercase without one trailing dot and not expanded
+    assert config.local_cnames == (
+        "web.home.arpa,target.home.arpa",
+        "grafana,traefik",
+    )
+    assert fields["local_cnames"] == config.local_cnames
+
+
+@pytest.mark.parametrize("ttl", ["1", "2147483647"])
+def test_local_cnames_accepts_ttl_boundaries(ttl: str):
+    # GIVEN a TTL at the inclusive boundary
+    config = PiholeConfig.model_validate({"local_cnames": f"web.home.arpa,alpha.home.arpa,{ttl}"})
+
+    # THEN it is stored unchanged
+    assert config.local_cnames == (f"web.home.arpa,alpha.home.arpa,{ttl}",)
+
+
+def test_local_cnames_normalises_ttl_without_leading_zeros():
+    # GIVEN a TTL written with leading zeros
+    config = PiholeConfig.model_validate({"local_cnames": "web.home.arpa,alpha.home.arpa,00300"})
+
+    # THEN it is stored as decimal text without leading zeros
+    assert config.local_cnames == ("web.home.arpa,alpha.home.arpa,300",)
+
+
+def test_local_cnames_trims_fields_and_ignores_blank_lines():
+    # GIVEN whitespace around fields and blank lines
+    config = PiholeConfig.model_validate(
+        {
+            "local_cnames": (
+                "\n  WEB.home.arpa. , ALPHA.home.arpa. , 00300 \n\n"
+                "  other.home.arpa , beta.home.arpa \n"
+            )
+        }
+    )
+
+    # THEN fields are trimmed and normalised, and blank lines ignored
+    assert config.local_cnames == (
+        "web.home.arpa,alpha.home.arpa,300",
+        "other.home.arpa,beta.home.arpa",
+    )
+
+
+def test_local_cnames_accepts_chain_without_loop():
+    # GIVEN a chain of aliases that does not loop
+    config = PiholeConfig.model_validate({"local_cnames": "a.lan,b.lan\nb.lan,c.lan"})
+
+    # THEN both entries are accepted in order
+    assert config.local_cnames == ("a.lan,b.lan", "b.lan,c.lan")
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["web.home.arpa", "web.home.arpa,alpha.home.arpa,300,extra"],
+    ids=["one-field", "four-fields"],
+)
+def test_local_cnames_rejects_wrong_field_count(line: str):
+    # GIVEN a line without two or three fields
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"local_cnames": line})
+
+    # THEN validation fails naming the option and line
+    message = str(exc_info.value)
+    assert "local-cnames" in message
+    assert line in message
+
+
+@pytest.mark.parametrize(
+    "ttl",
+    ["abc", "1.5", "-1", "0", "2147483648", ""],
+    ids=["non-numeric", "decimal", "negative", "zero", "too-large", "empty"],
+)
+def test_local_cnames_rejects_invalid_ttl(ttl: str):
+    # GIVEN an invalid optional TTL
+    line = f"web.home.arpa,alpha.home.arpa,{ttl}"
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"local_cnames": line})
+
+    # THEN validation fails naming the option and line
+    message = str(exc_info.value)
+    assert "local-cnames" in message
+    assert line in message
+
+
+@pytest.mark.parametrize("role", ["alias", "target"])
+def test_local_cnames_rejects_non_ascii_name(role: str):
+    # GIVEN a Kelvin sign that lowercases to ASCII "k"
+    bad = "\u212aeb.home.arpa"
+    line = f"{bad},alpha.home.arpa" if role == "alias" else f"web.home.arpa,{bad}"
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"local_cnames": line})
+
+    # THEN validation fails before lowercasing can accept it
+    assert "local-cnames" in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["", "bad_name.lan", "-bad.lan", "bad..lan", "a" * 64 + ".lan"],
+    ids=["empty", "underscore", "leading-hyphen", "double-dot", "overlong"],
+)
+def test_local_cnames_rejects_invalid_name(name: str):
+    # GIVEN an invalid alias or target name
+    line = f"{name},alpha.home.arpa"
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"local_cnames": line})
+
+    # THEN validation fails naming the option and line
+    message = str(exc_info.value)
+    assert "local-cnames" in message
+    assert line in message
+
+
+def test_local_cnames_rejects_repeated_alias_naming_both_lines():
+    # GIVEN two lines with the same alias, one written differently
+    first = "Web.Home.ARPA.,alpha.home.arpa"
+    second = "web.home.arpa,beta.home.arpa"
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"local_cnames": f"{first}\n{second}"})
+
+    # THEN validation names both lines and the repeated alias
+    message = str(exc_info.value)
+    assert "local-cnames" in message
+    assert first in message
+    assert second in message
+    assert "repeat alias" in message
+
+
+def test_local_cnames_rejects_self_reference():
+    # GIVEN an alias pointing at itself
+    line = "self.home.arpa,self.home.arpa"
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"local_cnames": line})
+
+    # THEN validation fails naming the option, line, and loop chain
+    message = str(exc_info.value)
+    assert "local-cnames" in message
+    assert line in message
+    assert "loop" in message
+    assert "self.home.arpa -> self.home.arpa" in message
+
+
+def test_local_cnames_rejects_two_line_loop_naming_both_lines():
+    # GIVEN two aliases pointing at each other
+    first = "a.home.arpa,b.home.arpa"
+    second = "b.home.arpa,a.home.arpa"
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"local_cnames": f"{first}\n{second}"})
+
+    # THEN validation names both lines and the loop
+    message = str(exc_info.value)
+    assert "local-cnames" in message
+    assert first in message
+    assert second in message
+    assert "loop" in message
+
+
+def test_local_cnames_rejects_three_line_loop_naming_all_lines():
+    # GIVEN three aliases forming a loop
+    first = "a.home.arpa,b.home.arpa"
+    second = "b.home.arpa,c.home.arpa"
+    third = "c.home.arpa,a.home.arpa"
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate({"local_cnames": f"{first}\n{second}\n{third}"})
+
+    # THEN validation names every line in the chain and the loop
+    message = str(exc_info.value)
+    assert "local-cnames" in message
+    assert first in message
+    assert second in message
+    assert third in message
+    assert "loop" in message
+
+
+def test_local_cnames_rejects_alias_matching_full_record_name():
+    # GIVEN an alias equal to a full-name local-dns-records hostname
+    # Mutation: dropping the full-record comparison accepts it.
+    record = "192.0.2.10 alpha.home.arpa"
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate(
+            {
+                "local_dns_records": record,
+                "local_cnames": "alpha.home.arpa,beta.home.arpa",
+            }
+        )
+
+    # THEN validation names the option, alias, other option, and line
+    message = str(exc_info.value)
+    assert "local-cnames" in message
+    assert "would hide hostname 'alpha.home.arpa'" in message
+    assert "alpha.home.arpa" in message
+    assert "local-dns-records" in message
+    assert record in message
+    assert "would hide" in message
+
+
+def test_local_cnames_rejects_alias_matching_short_record_name():
+    # GIVEN a short record expanded with local-domain and a matching
+    # alias
+    record = "192.0.2.10 alpha"
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate(
+            {
+                "local_domain": "home.arpa",
+                "local_dns_records": record,
+                "local_cnames": "alpha.home.arpa,beta.home.arpa",
+            }
+        )
+
+    # THEN validation rejects the alias and quotes the raw record line
+    message = str(exc_info.value)
+    assert "local-cnames" in message
+    assert "alpha.home.arpa" in message
+    assert "local-dns-records" in message
+    assert "line '192.0.2.10 alpha'" in message
+    assert "192.0.2.10 alpha.home.arpa" not in message
+
+
+def test_local_cnames_rejects_alias_matching_reservation_hostname():
+    # GIVEN a reservation hostname expanded with local-domain and a
+    # matching alias
+    # Mutation: dropping the expanded-name compare accepts it.
+    reservation = "aa:bb:cc:dd:ee:ff,192.168.1.50,nas"
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate(
+            {
+                "local_domain": "home.arpa",
+                "dhcp_reservations": reservation,
+                "local_cnames": "nas.home.arpa,alpha.home.arpa",
+            }
+        )
+
+    # THEN validation names the option, alias, other option, and line
+    message = str(exc_info.value)
+    assert "local-cnames" in message
+    assert "nas.home.arpa" in message
+    assert "dhcp-reservations" in message
+    assert reservation in message
+    assert "would hide" in message
+
+
+def test_local_cnames_rejects_alias_matching_managed_name_in_other_case():
+    # GIVEN mixed case in a full record hostname and its alias
+    record = "192.0.2.10 ALPHA.Home.ARPA"
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate(
+            {
+                "local_dns_records": record,
+                "local_cnames": "Alpha.Home.ARPA.,beta.home.arpa",
+            }
+        )
+
+    # THEN validation compares the lowercased names and rejects it
+    message = str(exc_info.value)
+    assert "local-cnames" in message
+    assert "alpha.home.arpa" in message
+    assert "local-dns-records" in message
+
+
+def test_local_cnames_accepts_name_avoiding_records_and_reservations():
+    # GIVEN an alias matching no managed record or reservation hostname
+    config = PiholeConfig.model_validate(
+        {
+            "local_domain": "home.arpa",
+            "local_dns_records": "192.0.2.10 alpha",
+            "dhcp_reservations": (
+                "aa:bb:cc:dd:ee:ff,192.168.1.50,nas\n11:22:33:44:55:66,192.168.1.51"
+            ),
+            "local_cnames": "web.home.arpa,alpha.home.arpa",
+        }
+    )
+
+    # THEN the alias is accepted; a hostname-less reservation is skipped
+    assert config.local_cnames == ("web.home.arpa,alpha.home.arpa",)
+
+
+def test_local_cnames_does_not_check_unmanaged_dhcp_client_names():
+    # GIVEN an alias equal to a DHCP client name the charm does not
+    # manage
+    config = PiholeConfig.model_validate(
+        {
+            "local_domain": "home.arpa",
+            "local_dns_records": "192.0.2.10 alpha",
+            "dhcp_reservations": "aa:bb:cc:dd:ee:ff,192.168.1.50,nas",
+            "local_cnames": "laptop.home.arpa,alpha.home.arpa",
+        }
+    )
+
+    # THEN it is accepted because the charm does not know that client
+    assert config.local_cnames == ("laptop.home.arpa,alpha.home.arpa",)
+
+
+def test_local_cnames_rejects_short_reservation_under_default_lan():
+    # GIVEN no local-domain and a reservation with a short hostname
+    # Mutation: comparing only the bare name accepts it.
+    reservation = "aa:bb:cc:dd:ee:ff,192.0.2.20,alpha"
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate(
+            {
+                "dhcp_reservations": reservation,
+                "local_cnames": "alpha.lan,beta.lan",
+            }
+        )
+
+    # THEN the alias under the assumed default lan is rejected
+    message = str(exc_info.value)
+    assert "local-cnames" in message
+    assert "alpha.lan" in message
+    assert "dhcp-reservations" in message
+    assert "assuming the unit's local domain is 'lan'" in message
+    assert "local-domain" in message
+    assert "rename the alias" in message
+
+
+def test_local_cnames_rejects_short_reservation_under_default_lan_other_case():
+    # GIVEN no local-domain and mixed case in the reservation and alias
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate(
+            {
+                "dhcp_reservations": "aa:bb:cc:dd:ee:ff,192.0.2.20,Alpha",
+                "local_cnames": "ALPHA.LAN.,beta.lan",
+            }
+        )
+
+    # THEN the lowercased names match under the assumed default lan
+    # Mutation: comparing case-sensitively accepts it.
+    message = str(exc_info.value)
+    assert "alpha.lan" in message
+    assert "assuming the unit's local domain is 'lan'" in message
+
+
+def test_local_cnames_accepts_alias_with_different_first_label():
+    # GIVEN a short reservation hostname and an alias with another label
+    # Mutation: rejecting any alias under lan rejects it.
+    config = PiholeConfig.model_validate(
+        {
+            "dhcp_reservations": "aa:bb:cc:dd:ee:ff,192.0.2.20,alpha",
+            "local_cnames": "gamma.lan,beta.lan",
+        }
+    )
+
+    # THEN the alias is accepted
+    assert config.local_cnames == ("gamma.lan,beta.lan",)
+
+
+def test_local_cnames_rejects_bare_alias_matching_reservation_without_domain():
+    # GIVEN no local-domain and an alias equal to the hostname
+    # Mutation: comparing only under the domain accepts it.
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate(
+            {
+                "dhcp_reservations": "aa:bb:cc:dd:ee:ff,192.0.2.20,alpha",
+                "local_cnames": "alpha,beta.lan",
+            }
+        )
+
+    # THEN the bare alias is rejected
+    message = str(exc_info.value)
+    assert "local-cnames" in message
+    assert "alpha" in message
+    assert "dhcp-reservations" in message
+    assert "would hide" in message
+
+
+def test_local_cnames_shadow_error_quotes_raw_reservation_line():
+    # GIVEN a raw reservation line that differs from its stored form
+    raw = "AA-BB-CC-DD-EE-FF, 192.168.1.50, Pirunas"
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate(
+            {
+                "local_domain": "home.arpa",
+                "dhcp_reservations": raw,
+                "local_cnames": "pirunas.home.arpa,beta.home.arpa",
+            }
+        )
+
+    # THEN the error quotes the raw line, not the canonical stored entry
+    message = str(exc_info.value)
+    assert f"line {raw!r}" in message
+    assert "aa:bb:cc:dd:ee:ff,192.168.1.50,pirunas" not in message
+
+
+def test_local_cnames_rejects_bare_alias_matching_reservation_other_case():
+    # GIVEN mixed case in the reservation hostname and bare alias
+    # Mutation: comparing case-sensitively accepts it.
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate(
+            {
+                "dhcp_reservations": "aa:bb:cc:dd:ee:ff,192.0.2.20,Alpha",
+                "local_cnames": "ALPHA,beta.lan",
+            }
+        )
+
+    # THEN the lowercased bare names match and the alias is rejected
+    assert "alpha" in str(exc_info.value)
+    assert "dhcp-reservations" in str(exc_info.value)
+
+
+def test_local_cnames_rejects_bare_alias_matching_reservation_with_domain():
+    # GIVEN local-domain set and a bare alias equal to the hostname
+    # Mutation: dropping the reservation bare comparison accepts it.
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate(
+            {
+                "local_domain": "home.arpa",
+                "dhcp_reservations": "aa:bb:cc:dd:ee:ff,192.0.2.20,alpha",
+                "local_cnames": "alpha,beta.home.arpa",
+            }
+        )
+
+    # THEN the bare alias is rejected
+    message = str(exc_info.value)
+    assert "alpha" in message
+    assert "dhcp-reservations" in message
+    assert "would hide" in message
+
+
+def test_local_cnames_accepts_bare_alias_with_different_reservation_name():
+    # GIVEN a bare alias matching no reservation hostname
+    # Mutation: rejecting every bare alias rejects it.
+    config = PiholeConfig.model_validate(
+        {
+            "dhcp_reservations": "aa:bb:cc:dd:ee:ff,192.0.2.20,alpha",
+            "local_cnames": "gamma,beta.lan",
+        }
+    )
+
+    # THEN the alias is accepted
+    assert config.local_cnames == ("gamma,beta.lan",)
+
+
+def test_local_cnames_accepts_bare_alias_over_short_record_name():
+    # GIVEN a short record expanded with local-domain and a bare alias
+    # Mutation: adding bare record candidates rejects this.
+    config = PiholeConfig.model_validate(
+        {
+            "local_domain": "home.arpa",
+            "local_dns_records": "192.0.2.10 alpha",
+            "local_cnames": "alpha,beta.home.arpa",
+        }
+    )
+
+    # THEN the bare alias is accepted; only the full name is served
+    assert config.local_cnames == ("alpha,beta.home.arpa",)
+
+
+def test_local_cnames_accepts_bare_alias_over_full_record():
+    # GIVEN a record written in full and a bare alias equal to its
+    # first label
+    # Mutation: adding bare record candidates rejects this.
+    config = PiholeConfig.model_validate(
+        {
+            "local_domain": "home.arpa",
+            "local_dns_records": "192.0.2.10 alpha.home.arpa",
+            "local_cnames": "alpha,beta.home.arpa",
+        }
+    )
+
+    # THEN the bare alias is accepted because dnsmasq serves only the
+    # written name
+    assert config.local_cnames == ("alpha,beta.home.arpa",)
+
+
+def test_local_cnames_accepts_bare_alias_with_different_short_record_name():
+    # GIVEN a short record and a bare alias matching no record name
+    config = PiholeConfig.model_validate(
+        {
+            "local_domain": "home.arpa",
+            "local_dns_records": (
+                "192.0.2.10 alpha\n192.0.2.11 alpha.other.com\n192.0.2.12 sub.alpha.home.arpa"
+            ),
+            "local_cnames": "gamma,beta.home.arpa",
+        }
+    )
+
+    # THEN the alias is accepted for other-domain and multi-label
+    # records
+    assert config.local_cnames == ("gamma,beta.home.arpa",)
+
+
+def test_local_cnames_accepts_default_reservation_alias_under_other_domain():
+    # GIVEN a short reservation hostname and an alias under another
+    # domain
+    config = PiholeConfig.model_validate(
+        {
+            "dhcp_reservations": "aa:bb:cc:dd:ee:ff,192.0.2.20,alpha",
+            "local_cnames": "alpha.example.com,beta.lan",
+        }
+    )
+
+    # THEN the alias is accepted; it hides nothing on a default unit
+    assert config.local_cnames == ("alpha.example.com,beta.lan",)
+
+
+def test_local_cnames_uses_configured_local_domain_not_default_lan():
+    # GIVEN local-domain set and a reservation with a short hostname
+    # Mutation: always assuming lan rejects the lan alias or accepts
+    # the configured one.
+    reservation = "aa:bb:cc:dd:ee:ff,192.0.2.20,alpha"
+    config = PiholeConfig.model_validate(
+        {
+            "local_domain": "example.com",
+            "dhcp_reservations": reservation,
+            "local_cnames": "alpha.lan,beta.lan",
+        }
+    )
+
+    # THEN the alias under lan is accepted
+    assert config.local_cnames == ("alpha.lan,beta.lan",)
+
+    # AND the alias under the configured domain is rejected
+    with pytest.raises(pydantic.ValidationError) as exc_info:
+        PiholeConfig.model_validate(
+            {
+                "local_domain": "example.com",
+                "dhcp_reservations": reservation,
+                "local_cnames": "alpha.example.com,beta.lan",
+            }
+        )
+    message = str(exc_info.value)
+    assert "alpha.example.com" in message
+    assert "dhcp-reservations" in message

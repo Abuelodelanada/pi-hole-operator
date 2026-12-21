@@ -1258,6 +1258,87 @@ def test_unset_dhcp_reservations_reports_active_note(
     )
 
 
+def test_config_changed_with_local_cnames_flows_to_intent(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+):
+    # GIVEN a machine with local-cnames set
+    state_in = dataclasses.replace(
+        base_state,
+        config={"local-cnames": "Web.Home.ARPA., Alpha.Home.ARPA.,0300"},
+    )
+
+    # WHEN the config-changed event fires
+    ctx.run(ctx.on.config_changed(), state_in)
+
+    # THEN the normalised CNAME reaches apply_ftl_config as a tuple
+    mock_pihole.apply_ftl_config.assert_called_once_with(
+        password=ADMIN_PASSWORD,
+        config={"dns.cnameRecords": ("web.home.arpa,alpha.home.arpa,300",)},
+    )
+
+
+def test_invalid_local_cnames_blocks_the_unit(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+):
+    # GIVEN a machine with an invalid local-cnames value (self loop)
+    state_in = dataclasses.replace(
+        base_state,
+        config={"local-cnames": "loop.home.arpa,loop.home.arpa"},
+    )
+
+    # WHEN the config-changed event fires
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
+
+    # THEN the unit is Blocked naming the option, and nothing converges
+    assert isinstance(state_out.unit_status, testing.BlockedStatus)
+    assert "local-cnames" in state_out.unit_status.message
+    mock_pihole.apply_ftl_config.assert_not_called()
+
+
+def test_unset_local_cnames_never_sends_the_key(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+):
+    # GIVEN CNAME records the operator did not ask the charm to manage
+    mock_pihole.cname_records.return_value = ("web.home.arpa,alpha.home.arpa",)
+
+    # WHEN the config-changed event fires with local-cnames unset
+    state_out = ctx.run(ctx.on.config_changed(), base_state)
+
+    # THEN the workload never receives dns.cnameRecords
+    assert isinstance(state_out.unit_status, ops.ActiveStatus)
+    mock_pihole.apply_ftl_config.assert_not_called()
+
+
+def test_unset_local_cnames_reports_active_note(
+    ctx: testing.Context[charm.PiholeCharm],
+    base_state: testing.State,
+    mock_pihole: MagicMock,
+    mock_resolved: MagicMock,
+):
+    # GIVEN a machine holding unmanaged local CNAME records
+    mock_pihole.cname_records.return_value = ("web.home.arpa,alpha.home.arpa",)
+
+    # WHEN status is collected
+    state_out = ctx.run(ctx.on.update_status(), base_state)
+
+    # THEN the unit is Active carrying the CNAME note
+    assert isinstance(state_out.unit_status, ops.ActiveStatus)
+    assert state_out.unit_status.message == (
+        "local CNAME records are set on the unit but not managed "
+        "(local-cnames is empty); setting local-cnames replaces them all, "
+        "so include any you want to keep, or set local-cnames=[] to remove them"
+    )
+
+
 def test_config_changed_with_ntp_enabled_applies_set_ntp_server(
     ctx: testing.Context[charm.PiholeCharm],
     base_state: testing.State,

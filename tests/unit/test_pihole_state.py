@@ -15,6 +15,7 @@ import pytest
 from pihole_config import PiholeConfig
 from pihole_state import (
     API_READY_TIMEOUT,
+    CNAME_RECORDS_KEY,
     DHCP_HOSTS_KEY,
     EXPORTER_SNAP_REVISIONS,
     FTL_DEFAULT_TLS_CERT,
@@ -130,6 +131,7 @@ def converged(**overrides: object) -> SnapPresent:
         dns_hosts=None,
         rev_servers=None,
         dhcp_hosts=None,
+        cname_records=None,
     )
     return dataclasses.replace(state, **overrides)
 
@@ -175,6 +177,7 @@ class FactsStub:
     dns_hosts_value: tuple[str, ...] | None = None
     rev_servers_value: tuple[str, ...] | None = None
     dhcp_hosts_value: tuple[str, ...] | None = None
+    cname_records_value: tuple[str, ...] | None = None
     exporter_rev: str | None = None
     exporter_pinned: str | None = None
     exporter_active_value: bool = False
@@ -320,6 +323,11 @@ class FactsStub:
         """Report the configured dhcp.hosts sequence."""
         self.reads.append("dhcp_hosts")
         return self.dhcp_hosts_value
+
+    def cname_records(self) -> tuple[str, ...] | None:
+        """Report the configured dns.cnameRecords sequence."""
+        self.reads.append("cname_records")
+        return self.cname_records_value
 
     def exporter_revision(self) -> str | None:
         """Report the installed exporter revision."""
@@ -581,6 +589,7 @@ def test_fetch_reads_every_fact_exactly_once():
     assert sorted(facts.reads) == [
         "api_facts",
         "blocking_enabled",
+        "cname_records",
         "connected_plugs",
         "dhcp_active",
         "dhcp_hosts",
@@ -1188,6 +1197,121 @@ def test_fetch_populates_dhcp_reservations():
 
     # THEN the tuple lands in the snapshot
     assert state == converged(dhcp_hosts=(RESERVATION,))
+
+
+# -- Stage 9: local-cnames drift. --------------------------------------
+
+CNAME = "web.home.arpa,alpha.home.arpa"
+OTHER_CNAME = "other.home.arpa,beta.home.arpa"
+CNAME_WITH_TTL = "web.home.arpa,alpha.home.arpa,300"
+
+
+def test_managed_local_cnames_with_absent_state_yields_set_ftl_config():
+    # GIVEN a managed CNAME and unreadable dns.cnameRecords
+    intent = PiholeIntent(admin_password=PASSWORD, local_cnames=(CNAME,))
+    state = converged(cname_records=None)
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN the CNAME is applied via the API
+    assert outcomes == (SetFTLConfig(password=PASSWORD, config=((CNAME_RECORDS_KEY, (CNAME,)),)),)
+
+
+def test_managed_local_cnames_with_different_state_yields_set_ftl_config():
+    # GIVEN a managed CNAME and a different observed list
+    intent = PiholeIntent(admin_password=PASSWORD, local_cnames=(CNAME,))
+    state = converged(cname_records=(OTHER_CNAME,))
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN the CNAME is applied via the API
+    assert outcomes == (SetFTLConfig(password=PASSWORD, config=((CNAME_RECORDS_KEY, (CNAME,)),)),)
+
+
+def test_managed_empty_local_cnames_with_aliases_yields_set_ftl_config():
+    # GIVEN a managed empty list and aliases on the unit
+    intent = PiholeIntent(admin_password=PASSWORD, local_cnames=())
+    state = converged(cname_records=(CNAME,))
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN the aliases are cleared via the API
+    assert outcomes == (SetFTLConfig(password=PASSWORD, config=((CNAME_RECORDS_KEY, ()),)),)
+
+
+def test_managed_empty_local_cnames_with_no_aliases_is_converged():
+    # GIVEN a managed empty list and no aliases on the unit
+    intent = PiholeIntent(admin_password=PASSWORD, local_cnames=())
+    state = converged(cname_records=())
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN nothing happens
+    assert outcomes == (Noop(),)
+
+
+def test_local_cnames_order_change_yields_set_ftl_config():
+    # GIVEN the same aliases in a different written order
+    intent = PiholeIntent(
+        admin_password=PASSWORD,
+        local_cnames=(OTHER_CNAME, CNAME),
+    )
+    state = converged(cname_records=(CNAME, OTHER_CNAME))
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN the order change is applied via the API
+    assert outcomes == (
+        SetFTLConfig(
+            password=PASSWORD,
+            config=((CNAME_RECORDS_KEY, (OTHER_CNAME, CNAME)),),
+        ),
+    )
+
+
+def test_matching_local_cnames_is_converged():
+    # GIVEN a managed CNAME equal to the observed list
+    intent = PiholeIntent(admin_password=PASSWORD, local_cnames=(CNAME,))
+    state = converged(cname_records=(CNAME,))
+
+    # WHEN the plan is computed
+    outcomes = compute(state, intent)
+
+    # THEN nothing happens
+    assert outcomes == (Noop(),)
+
+
+def test_unmanaged_local_cnames_never_emits_the_key():
+    # GIVEN unmanaged aliases and a unit holding aliases
+    state = converged(cname_records=(CNAME,))
+
+    # WHEN the plan is computed
+    outcomes = compute(state, INTENT)
+
+    # THEN no SetFTLConfig carries dns.cnameRecords
+    assert outcomes == (Noop(),)
+    assert not any(
+        key == CNAME_RECORDS_KEY
+        for outcome in outcomes
+        if isinstance(outcome, SetFTLConfig)
+        for key, _ in outcome.config
+    )
+
+
+def test_fetch_populates_local_cnames():
+    # GIVEN a machine whose pihole.toml holds CNAME records
+    facts = FactsStub(cname_records_value=(CNAME, CNAME_WITH_TTL))
+
+    # WHEN the world is read
+    state = fetch(facts, PASSWORD)
+
+    # THEN the tuple lands in the snapshot
+    assert state == converged(cname_records=(CNAME, CNAME_WITH_TTL))
 
 
 def test_dhcp_reservations_apply_while_dhcp_is_disabled():
@@ -2775,6 +2899,102 @@ def test_unmanaged_dhcp_reservations_note_yields_to_blocked():
     )
 
 
+UNMANAGED_CNAMES_NOTE = (
+    "local CNAME records are set on the unit but not managed "
+    "(local-cnames is empty); setting local-cnames replaces them all, "
+    "so include any you want to keep, or set local-cnames=[] to remove them"
+)
+
+
+def test_unmanaged_local_cnames_reports_active_message():
+    # GIVEN an unmanaged intent and a unit holding CNAME records
+    state = converged(cname_records=(CNAME,))
+
+    # WHEN the status is decided
+    report = status_plan(state, INTENT, None)
+
+    # THEN the Active status carries the CNAME note
+    assert report == ReportThenDiagnose(statuses=(Active(message=UNMANAGED_CNAMES_NOTE),))
+
+
+def test_unmanaged_empty_local_cnames_is_plain_active():
+    # GIVEN an unmanaged intent and a unit holding no CNAME records
+    state = converged(cname_records=())
+
+    # WHEN the status is decided
+    report = status_plan(state, INTENT, None)
+
+    # THEN it is plain Active with no note
+    assert report == ReportThenDiagnose(statuses=(Active(),))
+
+
+def test_unmanaged_unknown_local_cnames_is_plain_active():
+    # GIVEN an unmanaged intent and unreadable dns.cnameRecords
+    state = converged(cname_records=None)
+
+    # WHEN the status is decided
+    report = status_plan(state, INTENT, None)
+
+    # THEN it is plain Active with no note
+    assert report == ReportThenDiagnose(statuses=(Active(),))
+
+
+def test_managed_local_cnames_never_reports_the_note():
+    # GIVEN an intent that manages CNAME records, even a different list
+    intent = PiholeIntent(
+        admin_password=PASSWORD,
+        local_cnames=(OTHER_CNAME,),
+    )
+    state = converged(cname_records=(CNAME,))
+
+    # WHEN the status is decided
+    report = status_plan(state, intent, None)
+
+    # THEN the CNAME note does not appear
+    assert report == ReportThenDiagnose(statuses=(Active(),))
+
+
+def test_managed_empty_local_cnames_never_reports_the_note():
+    # GIVEN an empty managed intent and CNAME records on the unit
+    intent = PiholeIntent(admin_password=PASSWORD, local_cnames=())
+    state = converged(cname_records=(CNAME,))
+
+    # WHEN the status is decided
+    report = status_plan(state, intent, None)
+
+    # THEN the unmanaged CNAME note does not appear
+    assert report == ReportThenDiagnose(statuses=(Active(),))
+
+
+def test_unmanaged_local_cnames_note_yields_to_maintenance():
+    # GIVEN unmanaged CNAME records while FTL is down
+    state = converged(cname_records=(CNAME,), ftl_enabled=False, ftl_active=False)
+
+    # WHEN the status is decided
+    report = status_plan(state, INTENT, None)
+
+    # THEN Maintenance wins over the note
+    assert report == Report(statuses=(Maintenance("starting the Pi-hole FTL daemon"),))
+
+
+def test_unmanaged_local_cnames_note_yields_to_blocked():
+    # GIVEN unmanaged CNAME records while the API is down
+    state = converged(cname_records=(CNAME,), api_ready=False)
+
+    # WHEN the status is decided
+    report = status_plan(state, INTENT, None)
+
+    # THEN Blocked wins over the note
+    assert report == ReportThenDiagnose(
+        statuses=(
+            Blocked(
+                "FTL is running but its HTTP API on port 80 is not answering; "
+                "check the webserver lines in FTL.log on the machine"
+            ),
+        )
+    )
+
+
 def test_unmanaged_notes_compose_deterministically():
     # GIVEN every unmanaged note present
     state = converged(
@@ -2782,19 +3002,20 @@ def test_unmanaged_notes_compose_deterministically():
         dns_hosts=(RECORD,),
         rev_servers=(FORWARDING_ENTRY,),
         dhcp_hosts=(RESERVATION,),
+        cname_records=(CNAME,),
     )
 
     # WHEN the status is decided
     report = status_plan(state, INTENT, None)
 
-    # THEN domain, records, forwarding and reservation notes join
-    # with "; "
+    # THEN the notes join with "; "
     assert report == ReportThenDiagnose(
         statuses=(
             Active(
                 message=(
                     f"{UNMANAGED_DOMAIN_NOTE}; {UNMANAGED_RECORDS_NOTE}; "
-                    f"{UNMANAGED_FORWARDING_NOTE}; {UNMANAGED_RESERVATIONS_NOTE}"
+                    f"{UNMANAGED_FORWARDING_NOTE}; {UNMANAGED_RESERVATIONS_NOTE}; "
+                    f"{UNMANAGED_CNAMES_NOTE}"
                 )
             ),
         )

@@ -26,6 +26,8 @@
 **Amended:** 2026-12-19 — §2.14 records the mandatory-domain restriction as a deliberate cost left possible to extend, and the duplicate-rule consequence for dnsmasq server groups.
 **Amended:** 2026-12-19 — §2.14 corrected: an entry without a domain forwards reverse lookups and single-label names but not a named domain, superseding the earlier "reverse-only restriction" wording; the unspecified-server rejection carries its own reason, separate from prefix 0.
 **Amended:** 2026-12-20 — §2.1 gains `dhcp-reservations`, and §2.15 records whole-list ownership of `dhcp.hosts`, `[]` as managed empty, canonicalisation and duplicate rules, single-label hostname handling without stored expansion, rejection of dnsmasq lease-time/control forms and repeated hostnames, the charm's unusable-IPv4 exclusions, the DHCP-enabled pool-subnet check, the local domain from `dns.domain.name` (`lan` by default), and the rejected alternatives.
+**Amended:** 2026-12-20 — §2.1 gains `local-cnames`, and §2.16 records whole-list ownership of `dns.cnameRecords`, `[]` as managed empty, duplicate and loop rules, and the rejected alternatives.
+**Amended:** 2026-12-20 — §2.16 narrows the target requirement to names the unit holds locally and records the rule rejecting an alias equal to a managed `local-dns-records` or `dhcp-reservations` hostname, including its comparison and the limit that unmanaged DHCP client names are not checked; it also records that an unset `local-domain` assumes FTL's default `lan`, with the out-of-band-domain limit, compares bare hostnames for reservations while records use their full stored name, gives the reasons for rejecting TTL 0, underscores and wildcards, and cites snap-constraints for the written-name record behaviour and the TTL definition; it also records that a literal wildcard alias only answers a query for the literal name.
 **Related:** [ADR-0001: Charm Scope and Specification](0001-charm-scope-and-specification.md), [ADR-0004: FTL Configuration Mechanism](0004-ftl-configuration-mechanism.md), [ADR-0007: Admin Password Handling](0007-admin-password-handling.md), [ADR-0011: TLS Certificates for the Admin UI](0011-tls-certificates-for-the-admin-ui.md)
 
 ---
@@ -69,6 +71,7 @@ re-added.
 | `local-dns-records` | string (one `<IP> <HOSTNAME>` per line) | Names of infrastructure no charm manages; no `dns_record` requirer is deployed here (see §2.13); a Juju space does not express records; out-of-band UI/API edits are undeclarative and lost on recreate. Empty means unmanaged; `[]` removes all records. See §2.13. |
 | `conditional-forwarding` | string (one `<CIDR>,<SERVER>,<DOMAIN>` per line) | Which server answers for which subnet and domain is network data no charm owns; no relation interface covers forwarding a zone to a server (`dns_record` is for address records); a Juju space does not express it; entries added by hand in the UI are undeclarative and lost on recreate. Empty means unmanaged; `[]` removes every entry. See §2.14. |
 | `dhcp-reservations` | string (one `<MAC>,<IP>[,<HOSTNAME>]` per line) | Static DHCP lease reservations pin a MAC to an address and optional name; no relation interface owns reservations, a Juju space does not express them, and entries added by hand are undeclarative and lost on recreate. Empty means unmanaged; `[]` removes every reservation. See §2.15. |
+| `local-cnames` | string (one `<ALIAS>,<TARGET>[,<TTL>]` per line) | Operator-declared local aliases have no relation interface; `dns_record` is for address records, a Juju space does not express names, and aliases added by hand in the UI are undeclarative and lost on recreate. Empty means unmanaged; `[]` removes every alias. See §2.16. |
 
 `pydantic` parses all of these via `self.load_config(PiholeConfig,
 errors="blocked")`. Dashes map to underscores automatically, `Field(alias=...)` is
@@ -573,6 +576,91 @@ broadcast addresses rejected, reservations inside the pool's subnet when DHCP
 is enabled, a single lowercase label for the optional hostname with dnsmasq
 lease-time/control forms rejected, no duplicate MAC, IP, or hostname, and no
 lease time, tags, client id, or `ignore` fields).
+
+### 2.16 `local-cnames` owns the whole `dns.cnameRecords` list
+
+`local-cnames` is a multiline string, default empty. Each non-blank line is
+`<ALIAS>,<TARGET>[,<TTL>]`, trimmed and comma-split into two or three fields;
+the charm stores entries in written order as `<alias>,<target>` or
+`<alias>,<target>,<ttl>`. ALIAS and TARGET reject non-ASCII input, are
+lowercased, strip one trailing dot, and follow the same label rule as
+`local-domain`: letters, digits and hyphens, labels of 1–63 characters, names
+of at most 253 characters, and single labels allowed; no short-name expansion
+is stored. TTL is optional, ASCII digits only, a whole number from 1 to
+2147483647, and stored as decimal text without leading zeros. An alias may
+appear once; the second line is rejected naming both lines, because the
+bundled dnsmasq refuses to start with a repeated alias
+([snap-constraints §7.2.12](../snap-constraints.md)). An alias whose target is
+itself, and any chain of aliases that returns to an earlier alias, is rejected
+naming the lines in the chain, because dnsmasq detects CNAME loops and aborts
+([snap-constraints §7.2.12](../snap-constraints.md)).
+
+Empty means **unmanaged**: the charm never writes `dns.cnameRecords` and leaves
+what is on the unit. The literal `[]` means **managed empty**, removing every
+alias. When set, the charm owns `dns.cnameRecords` as a whole list through the
+existing FTL-API config path: setting the option replaces every alias on the
+unit, including entries added by hand. Changing it restarts FTL in place
+because `dns.cnameRecords` carries `FLAG_RESTART_FTL`
+([snap-constraints §7.2.12](../snap-constraints.md)); no separate outcome is
+needed.
+
+The target is not checked for existence. It must be a name the unit holds
+locally and not one learned from upstream: a record in `local-dns-records`, a
+DHCP client name, or another alias. dnsmasq answers a configured alias itself
+and looks the target up only in its own cache, so it never forwards the target
+query upstream ([snap-constraints §7.2.12](../snap-constraints.md), which cites
+`answer_request` in `src/dnsmasq/rfc1035.c`). A warning channel for a missing
+target does not exist.
+
+An alias must not equal a hostname managed by `local-dns-records` or
+`dhcp-reservations`: dnsmasq answers the alias and never returns the managed
+address record, hiding that name. The comparison lowercases both names and
+expands a short hostname with `local-domain` when set, or with FTL's default
+domain `lan` when `local-domain` is unset; a short name in `local-dns-records`
+requires `local-domain` by that option's own validation, so the assumed default
+applies to reservation hostnames. For reservations it compares each alias
+with both the bare hostname and the name under the domain, because dnsmasq
+publishes each lease under its FQDN and, when `dhcp-fqdn` is unset, also under
+its bare hostname ([snap-constraints §7.2.11](../snap-constraints.md)). Records
+in `local-dns-records` are compared under their full stored name only, because
+dnsmasq serves a record from `dns.hosts` only under the name as written
+([snap-constraints §7.2.12](../snap-constraints.md)); a short record hostname
+is stored expanded with `local-domain`, and its bare form is not served. If
+the unit holds a domain set out of band that is neither
+`lan` nor the configured `local-domain`, the comparison may miss or
+over-reject; the operator names the real domain in `local-domain` to make it
+exact. Names of DHCP clients not managed by the charm are not checked, because
+the charm does not know them. The option description and README state the rule.
+
+The strict subset extends to values dnsmasq accepts. A TTL of 0 is rejected
+because the dnsmasq manual defines the CNAME TTL as a positive integer and a
+zero would be indistinguishable from writing no TTL at all: FTL writes no
+`local-ttl` line, dnsmasq's `local_ttl` defaults to zero, and a CNAME without
+a TTL takes that value ([snap-constraints §7.2.12](../snap-constraints.md)).
+Names containing `_` are rejected because the charm uses one name rule across
+these options, so an operator who writes a name the same way gets the same
+result everywhere. Names starting with `*` are rejected because they are not
+names under that shared rule and would answer no query on this unit: wildcard
+matching for CNAMEs at tag v6.7 exists only in the authoritative-zone path, so
+`*.example.com` is stored as a literal name that matches no other name, and
+only a query for the literal name would be answered.
+
+Approach (A), chosen: a config option for operator-declared local aliases,
+because the operator owns which local name aliases which target.
+
+Rejected alternatives:
+
+- **A relation.** No relation interface carries local aliases; `dns_record` is
+  for address records, not aliases.
+- **Aliases added by hand in the UI.** Undeclarative and lost when the unit is
+  recreated; the charm cannot reconcile drift or carry them across a
+  deployment.
+
+Consequences: clearing the option leaves the aliases on the unit and the status
+reports them ([ADR-0005 §2.3](0005-status-semantics-and-failure-handling.md));
+changing the option briefly interrupts DNS for the restart; the charm's
+accepted set is a strict subset of dnsmasq's syntax (one alias per entry,
+validated names, bounded TTL, no duplicate alias or loop).
 
 ---
 

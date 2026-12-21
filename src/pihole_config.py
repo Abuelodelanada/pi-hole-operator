@@ -5,6 +5,7 @@ See ADR-0006 §2.1 and §2.9.
 
 import ipaddress
 import re
+from collections.abc import Mapping
 from enum import StrEnum
 from typing import TypedDict, cast
 
@@ -111,6 +112,78 @@ def _parse_dhcp_hostname(raw_hostname: str, line: str) -> str:
             "a valid DHCP hostname"
         )
     return hostname
+
+
+def _parse_cname_name(raw_name: str, line: str, role: str) -> str:
+    """Validate a CNAME alias or target and return lowercase text."""
+    if not raw_name.isascii():
+        raise ValueError(f"local-cnames line {line!r}: {role} {raw_name!r} must be ASCII")
+    name = raw_name.lower()
+    if name.endswith("."):
+        name = name[:-1]
+    if not _valid_domain(name):
+        raise ValueError(
+            f"local-cnames line {line!r}: {role} {raw_name!r} is not a valid DNS name"
+        )
+    return name
+
+
+def _parse_cname_ttl(raw_ttl: str, line: str) -> str:
+    """Validate an optional TTL and return decimal text."""
+    if not raw_ttl.isascii() or not raw_ttl.isdigit():
+        raise ValueError(
+            f"local-cnames line {line!r}: TTL {raw_ttl!r} must be ASCII digits "
+            "from 1 to 2147483647"
+        )
+    ttl = int(raw_ttl)
+    if not 1 <= ttl <= 2147483647:
+        raise ValueError(
+            f"local-cnames line {line!r}: TTL {raw_ttl!r} must be from 1 to 2147483647"
+        )
+    return str(ttl)
+
+
+def _hidden_reservation_name(
+    alias: str, hostname: str, local_domain: str | None
+) -> tuple[str, str | None] | None:
+    """Return the hidden reservation name and assumed domain, if any."""
+    alias_name = alias.lower()
+    hostname_name = hostname.lower()
+    if alias_name == hostname_name:
+        return hostname_name, None
+    domain = local_domain.lower() if local_domain is not None else None
+    assumed_domain: str | None = None
+    if domain is None:
+        domain = pihole_state.FTL_DEFAULT_LOCAL_DOMAIN
+        assumed_domain = domain
+    expanded = f"{hostname_name}.{domain}"
+    if alias_name == expanded:
+        return expanded, assumed_domain
+    return None
+
+
+def _raw_line_map(raw: object, entries: tuple[str, ...] | None) -> Mapping[str, str]:
+    """Map each stored entry to the raw line it came from."""
+    if not entries or not isinstance(raw, str):
+        return {}
+    lines = tuple(line.strip() for line in raw.splitlines() if line.strip())
+    return dict(zip(entries, lines, strict=True))
+
+
+def _shadow_message(
+    alias: str, hidden: str, assumed_domain: str | None, option: str, line: str
+) -> str:
+    """Build the error for an alias shadowing a managed hostname."""
+    message = (
+        f"local-cnames alias {alias!r} would hide hostname {hidden!r} "
+        f"managed by {option} line {line!r}"
+    )
+    if assumed_domain is not None:
+        message += (
+            f", assuming the unit's local domain is {assumed_domain!r}; "
+            "name the unit's domain in local-domain or rename the alias"
+        )
+    return message
 
 
 def _parse_conditional_network(raw_cidr: str, line: str) -> str:
@@ -243,6 +316,7 @@ class IntentFields(TypedDict):
     local_dns_records: tuple[str, ...] | None
     conditional_forwarding: tuple[str, ...] | None
     dhcp_reservations: tuple[str, ...] | None
+    local_cnames: tuple[str, ...] | None
 
 
 class PiholeConfig(pydantic.BaseModel):
@@ -253,6 +327,9 @@ class PiholeConfig(pydantic.BaseModel):
     """
 
     model_config = pydantic.ConfigDict(frozen=True)
+
+    _raw_local_dns_records: Mapping[str, str] = pydantic.PrivateAttr(default_factory=dict)
+    _raw_dhcp_reservations: Mapping[str, str] = pydantic.PrivateAttr(default_factory=dict)
 
     upstream_dns: str = pydantic.Field(
         default="",
@@ -342,6 +419,29 @@ class PiholeConfig(pydantic.BaseModel):
             "is set and is invalid otherwise. Hostname letters are converted "
             "to lowercase. Clearing the option does not change the records on "
             "the unit."
+        ),
+    )
+    local_cnames: tuple[str, ...] | None = pydantic.Field(
+        default=None,
+        description=(
+            "Local DNS CNAME records, one per line as '<ALIAS>,<TARGET>[,<TTL>]'. "
+            "ALIAS and TARGET are DNS names; letters are converted to lowercase and "
+            "one trailing dot is stripped. TTL, when present, is a whole number from "
+            "1 to 2147483647. Empty means the charm does not manage dns.cnameRecords; "
+            "the literal [] removes every alias. Setting this option replaces all "
+            "aliases on the unit, including ones added by hand. The target must be a "
+            "name the unit holds locally and not one learned from upstream: a record "
+            "in local-dns-records, a DHCP client, or another alias. Each alias may "
+            "appear once and alias loops are rejected. An alias is rejected when it "
+            "equals the full name of a record in local-dns-records, or the hostname "
+            "of a reservation in dhcp-reservations, compared both as the bare name "
+            "and under the domain in effect, because it would hide that name; a "
+            "short hostname is compared under local-domain when set or under lan when "
+            "not. A unit whose domain was set out of band to another domain is "
+            "compared under the wrong domain, so the check may miss or reject too "
+            "much; name the unit's real domain in local-domain for an exact check. "
+            "Names of DHCP clients not managed by the charm are not checked. Changing "
+            "it restarts the DNS resolver briefly."
         ),
     )
     conditional_forwarding: tuple[str, ...] | None = pydantic.Field(
@@ -569,6 +669,51 @@ class PiholeConfig(pydantic.BaseModel):
             entries.append(f"{mac},{ip},{hostname}" if hostname is not None else f"{mac},{ip}")
         return tuple(entries)
 
+    @pydantic.field_validator("local_cnames", mode="before")
+    @classmethod
+    def _parse_local_cnames(cls, value: str | None) -> tuple[str, ...] | None:
+        """Parse CNAME records; empty unmanaged, [] empty."""
+        if value is None or not value.strip():
+            return None
+        if value.strip() == "[]":
+            return ()
+        lines = tuple(line.strip() for line in value.splitlines() if line.strip())
+        entries: list[str] = []
+        alias_targets: dict[str, tuple[str, str]] = {}
+        for line in lines:
+            fields = [field.strip() for field in line.split(",")]
+            if len(fields) not in (2, 3):
+                raise ValueError(f"local-cnames line {line!r} must be '<ALIAS>,<TARGET>[,<TTL>]'")
+            raw_alias, raw_target = fields[0], fields[1]
+            alias = _parse_cname_name(raw_alias, line, "alias")
+            target = _parse_cname_name(raw_target, line, "target")
+            ttl = _parse_cname_ttl(fields[2], line) if len(fields) == 3 else None
+            if alias in alias_targets:
+                raise ValueError(
+                    f"local-cnames lines {alias_targets[alias][1]!r} and {line!r} "
+                    f"repeat alias {alias!r}; dnsmasq refuses to start with a "
+                    "repeated alias"
+                )
+            alias_targets[alias] = (target, line)
+            chain_lines = [line]
+            chain_names = [alias]
+            current = target
+            while current in alias_targets:
+                next_target, next_line = alias_targets[current]
+                if current == alias:
+                    chain_names.append(alias)
+                    rendered_lines = ", ".join(repr(chain_line) for chain_line in chain_lines)
+                    raise ValueError(
+                        f"local-cnames lines {rendered_lines}: CNAME loop "
+                        f"{' -> '.join(chain_names)}; dnsmasq refuses to start with "
+                        "a CNAME loop"
+                    )
+                chain_names.append(current)
+                chain_lines.append(next_line)
+                current = next_target
+            entries.append(f"{alias},{target},{ttl}" if ttl is not None else f"{alias},{target}")
+        return tuple(entries)
+
     @pydantic.model_validator(mode="after")
     def _validate_dhcp_pool(self) -> PiholeConfig:
         """Validate the DHCP pool when enabled.
@@ -681,6 +826,64 @@ class PiholeConfig(pydantic.BaseModel):
 
         return self
 
+    @pydantic.model_validator(mode="wrap")
+    @classmethod
+    def _capture_raw_lines_and_validate_cname_shadowing(
+        cls,
+        data: object,
+        handler: pydantic.ModelWrapValidatorHandler[PiholeConfig],
+    ) -> PiholeConfig:
+        """Keep raw lines and validate CNAME shadows."""
+        raw_dns: object = None
+        raw_reservations: object = None
+        if isinstance(data, dict):
+            values = cast("dict[str, object]", data)
+            raw_dns = values.get("local_dns_records")
+            raw_reservations = values.get("dhcp_reservations")
+        model = handler(data)
+        model._raw_local_dns_records = _raw_line_map(raw_dns, model.local_dns_records)
+        model._raw_dhcp_reservations = _raw_line_map(raw_reservations, model.dhcp_reservations)
+        model._validate_cname_shadowing()
+        return model
+
+    def _validate_cname_shadowing(self) -> None:
+        """Reject an alias shadowing a managed record or reservation."""
+        if not self.local_cnames:
+            return
+        for entry in self.local_cnames:
+            alias = entry.split(",", 1)[0]
+            for record in self.local_dns_records or ():
+                hostname = record.split(" ", 1)[1]
+                if alias.lower() == hostname.lower():
+                    raw_record = self._raw_local_dns_records.get(record, record)
+                    raise ValueError(
+                        _shadow_message(
+                            alias,
+                            hostname.lower(),
+                            None,
+                            "local-dns-records",
+                            raw_record,
+                        )
+                    )
+            for reservation in self.dhcp_reservations or ():
+                fields = reservation.split(",")
+                if len(fields) != 3:
+                    continue
+                hostname = fields[2]
+                hidden = _hidden_reservation_name(alias, hostname, self.local_domain)
+                if hidden is not None:
+                    hidden_name, assumed_domain = hidden
+                    raw_reservation = self._raw_dhcp_reservations.get(reservation, reservation)
+                    raise ValueError(
+                        _shadow_message(
+                            alias,
+                            hidden_name,
+                            assumed_domain,
+                            "dhcp-reservations",
+                            raw_reservation,
+                        )
+                    )
+
     def intent_fields(self) -> IntentFields:
         """Return the kwargs for PiholeIntent, minus admin_password.
 
@@ -710,6 +913,7 @@ class PiholeConfig(pydantic.BaseModel):
             "local_dns_records": self.local_dns_records,
             "conditional_forwarding": self.conditional_forwarding,
             "dhcp_reservations": self.dhcp_reservations,
+            "local_cnames": self.local_cnames,
         }
 
 

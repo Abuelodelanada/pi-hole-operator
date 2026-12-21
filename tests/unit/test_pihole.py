@@ -1850,6 +1850,65 @@ def test_apply_ftl_config_dhcp_hosts_order_mismatch(
         workload.apply_ftl_config(PASSWORD, {"dhcp.hosts": (first, second)})
 
 
+def test_apply_ftl_config_cname_records_round_trip(
+    workload: pihole.Pihole,
+    snap_data: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # GIVEN a Pi-hole whose TOML holds the applied CNAME list
+    write_cli_pw(snap_data, CLI_PW)
+    write_pihole_toml(
+        snap_data,
+        raw=(
+            "[dns]\ncnameRecords = ["
+            '"web.home.arpa,alpha.home.arpa", '
+            '"grafana.home.arpa,traefik.home.arpa,300"'
+            "]\n"
+        ),
+    )
+    api(
+        monkeypatch,
+        {**AUTH_OK, **LOGOUT_OK, "PATCH config": FakeResponse(200, {})},
+    )
+
+    # WHEN dns.cnameRecords is applied as a tuple
+    workload.apply_ftl_config(
+        PASSWORD,
+        {
+            "dns.cnameRecords": (
+                "web.home.arpa,alpha.home.arpa",
+                "grafana.home.arpa,traefik.home.arpa,300",
+            )
+        },
+    )
+
+    # THEN the read-back passes — the TOML list matches the tuple
+
+
+def test_apply_ftl_config_cname_records_order_mismatch(
+    workload: pihole.Pihole,
+    snap_data: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # GIVEN CNAME entries stored in a different order
+    first = "web.home.arpa,alpha.home.arpa"
+    second = "grafana.home.arpa,traefik.home.arpa,300"
+    write_cli_pw(snap_data, CLI_PW)
+    write_pihole_toml(
+        snap_data,
+        raw=f'[dns]\ncnameRecords = ["{second}", "{first}"]\n',
+    )
+    api(
+        monkeypatch,
+        {**AUTH_OK, **LOGOUT_OK, "PATCH config": FakeResponse(200, {})},
+    )
+
+    # WHEN dns.cnameRecords is applied in the opposite order
+    # THEN the read-back catches the order mismatch
+    with pytest.raises(pihole.PiholeError, match=r"dns\.cnameRecords"):
+        workload.apply_ftl_config(PASSWORD, {"dns.cnameRecords": (first, second)})
+
+
 def test_apply_ftl_config_upstreams_mismatch(
     workload: pihole.Pihole,
     snap_data: pathlib.Path,
@@ -3934,6 +3993,78 @@ def test_dhcp_hosts_non_string_member_is_none(workload: pihole.Pihole, snap_data
 
     # WHEN the fact is read
     result = workload.dhcp_hosts()
+
+    # THEN it is None
+    assert result is None
+
+
+def test_cname_records_reads_list_from_toml(workload: pihole.Pihole, snap_data: pathlib.Path):
+    """cname_records turns a TOML list of strings into a tuple."""
+    # GIVEN a pihole.toml with two CNAME records
+    write_pihole_toml(
+        snap_data,
+        raw=(
+            "[dns]\ncnameRecords = ["
+            '"web.home.arpa,alpha.home.arpa", '
+            '"grafana.home.arpa,traefik.home.arpa,300"'
+            "]\n"
+        ),
+    )
+
+    # WHEN the fact is read
+    result = workload.cname_records()
+
+    # THEN the tuple preserves order
+    assert result == (
+        "web.home.arpa,alpha.home.arpa",
+        "grafana.home.arpa,traefik.home.arpa,300",
+    )
+
+
+def test_cname_records_absent_is_none(workload: pihole.Pihole, snap_data: pathlib.Path):
+    """cname_records returns None when dns.cnameRecords is absent."""
+    # GIVEN a readable pihole.toml without dns.cnameRecords
+    write_pihole_toml(snap_data, raw="[dns]\nupstreams = []\n")
+
+    # WHEN the fact is read
+    result = workload.cname_records()
+
+    # THEN it is None
+    assert result is None
+
+
+def test_cname_records_missing_toml_is_none(workload: pihole.Pihole):
+    """cname_records returns None when pihole.toml does not exist."""
+    # GIVEN no pihole.toml
+    # WHEN the fact is read
+    result = workload.cname_records()
+
+    # THEN it is None
+    assert result is None
+
+
+def test_cname_records_not_a_list_is_none(workload: pihole.Pihole, snap_data: pathlib.Path):
+    """cname_records returns None when the key is not a list."""
+    # GIVEN a pihole.toml where dns.cnameRecords is a string
+    write_pihole_toml(
+        snap_data,
+        raw='[dns]\ncnameRecords = "web.home.arpa,alpha.home.arpa"\n',
+    )
+
+    # WHEN the fact is read
+    result = workload.cname_records()
+
+    # THEN it is None
+    assert result is None
+
+
+def test_cname_records_non_string_member_is_none(workload: pihole.Pihole, snap_data: pathlib.Path):
+    """cname_records returns None when a list member is not a string."""
+    # GIVEN a pihole.toml where a cnameRecords member is an integer
+    write_pihole_toml(snap_data, raw="[dns]\ncnameRecords = [123]\n")
+
+    # WHEN the fact is read
+    result = workload.cname_records()
 
     # THEN it is None
     assert result is None
